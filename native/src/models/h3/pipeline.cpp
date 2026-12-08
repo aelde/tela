@@ -625,7 +625,7 @@ class H3Pipeline final : public engine::Pipeline {
         if (is_recodecs) codecs_.reset();
       }
       options_ = next;
-      if (next.has_explicit_host_ram) os::set_host_ram_budget_bytes(next.host_ram_bytes);
+      if (next.has_explicit_ram_budget) os::set_host_ram_budget_bytes(next.ram_budget_bytes);
       model_.vram_budget = next.vram_budget_bytes;
       if (is_reload) {
         load_weights(stream, fn, ctx);
@@ -668,7 +668,7 @@ class H3Pipeline final : public engine::Pipeline {
         write_banner(since_ms(start) / 1000.0);
     } catch (...) {
       options_ = before;
-      if (next.has_explicit_host_ram) os::set_host_ram_budget_bytes(before.host_ram_bytes);
+      if (next.has_explicit_ram_budget) os::set_host_ram_budget_bytes(before.ram_budget_bytes);
       model_.vram_budget = before.vram_budget_bytes;
       model_.profile = prev_profile;
       gpu_name_ = prev_gpu;

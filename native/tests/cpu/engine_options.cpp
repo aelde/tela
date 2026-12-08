@@ -512,11 +512,11 @@ int main() {
         expect_rejected("vram-budget=bogus", "vram-budget");
         expect_rejected("vram-budget=-8gb", "vram-budget");
         expect_rejected("vram-budget=0gb", "vram-budget");
-        const model::Options ohr = parse({"host-ram=16gb", "spill-dir=/tmp/tela-spill-test"});
-        require(ohr.host_ram_bytes == (std::size_t(16) << 30), "host-ram=16gb");
+        const model::Options ohr = parse({"ram-budget=16gb", "spill-dir=/tmp/tela-spill-test"});
+        require(ohr.ram_budget_bytes == (std::size_t(16) << 30), "ram-budget=16gb");
         require(ohr.spill_dir == fs::path("/tmp/tela-spill-test"), "spill-dir parsed");
-        require(parse({"host-ram=auto"}, ohr).host_ram_bytes == 0, "host-ram=auto");
-        expect_rejected("host-ram=bogus", "host-ram");
+        require(parse({"ram-budget=auto"}, ohr).ram_budget_bytes == 0, "ram-budget=auto");
+        expect_rejected("ram-budget=bogus", "ram-budget");
         expect_rejected("window-frames=-1", "window-frames");
         expect_rejected("window-frames=abc", "window-frames");
         expect_rejected("window-overlap=-5", "window-overlap");

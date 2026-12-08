@@ -524,7 +524,7 @@ Options parse(const engine::Options& common) {
   if (!common.checkpoint.empty()) opts.checkpoint = common.checkpoint;
   if (!common.has_explicit_models && !common.models.empty()) opts.models = common.models;
   if (!common.has_explicit_vram_budget && common.vram_budget_bytes != 0) opts.vram_budget_bytes = common.vram_budget_bytes;
-  if (!common.has_explicit_host_ram && common.host_ram_bytes != 0) opts.host_ram_bytes = common.host_ram_bytes;
+  if (!common.has_explicit_ram_budget && common.ram_budget_bytes != 0) opts.ram_budget_bytes = common.ram_budget_bytes;
   if (!common.has_explicit_spill_dir && !common.spill_dir.empty()) opts.spill_dir = common.spill_dir;
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
