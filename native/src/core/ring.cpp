@@ -209,18 +209,33 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
   start.wait_on(copy_);
   if (uploader_) {
     CUDA_CHECK(cudaGetDevice(&dev_));
-    feeder_ = std::thread([this] { feeder_loop(); });
+    feeder_ = std::make_unique<RingFeeder>(
+        window_.count, window_.slots,
+        [this, dev_set = false](int piece) mutable {
+          if (!dev_set) {
+            CUDA_CHECK(cudaSetDevice(dev_));
+            dev_set = true;
+          }
+          upload_piece(piece);
+        },
+        [this] {
+          gpu::drain_teardown(copy_);
+          if (uploader_) uploader_->release_staging();
+        });
   }
 }
 
 Ring::~Ring() noexcept {
-  if (feeder_.joinable()) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      feeder_stop_ = true;
+  if (feeder_) {
+    feeder_->stop();
+    if (feeder_->had_activity()) {
+      int prev_dev = -1;
+      const bool switched = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_);
+      if (switched) (void)cudaSetDevice(dev_);
+      gpu::drain_teardown(copy_);
+      if (uploader_) uploader_->drain();
+      if (switched) (void)cudaSetDevice(prev_dev);
     }
-    cv_feeder_.notify_all();
-    feeder_.join();
   }
 }
 
@@ -250,48 +265,12 @@ void Ring::upload_piece(int piece) {
   copied_[static_cast<std::size_t>(piece)].record(copy_);
 }
 
-void Ring::feeder_loop() noexcept {
-  try {
-    CUDA_CHECK(cudaSetDevice(dev_));
-    for (;;) {
-      int piece = -1;
-      {
-        std::unique_lock<std::mutex> lock(mu_);
-        cv_feeder_.wait(lock, [&] {
-          return feeder_stop_ ||
-                 (feeder_active_ && feeder_issued_ < window_.count && feeder_issued_ < feeder_released_ + window_.slots);
-        });
-        if (feeder_stop_ || feeder_issued_ >= window_.count) return;
-        piece = feeder_issued_;
-      }
-      upload_piece(piece);
-      {
-        std::lock_guard<std::mutex> lock(mu_);
-        ++feeder_issued_;
-      }
-      cv_main_.notify_all();
-    }
-  } catch (...) {
-    gpu::drain_teardown(copy_);
-    if (uploader_) uploader_->release_staging();
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      feeder_error_ = std::current_exception();
-    }
-    cv_main_.notify_all();
-  }
-}
-
 void Ring::prefetch() {
-  if (!uploader_) {
+  if (!feeder_) {
     issue();
     return;
   }
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    feeder_active_ = true;
-  }
-  cv_feeder_.notify_one();
+  feeder_->prefetch();
 }
 
 void Ring::issue() try {
@@ -310,7 +289,7 @@ void Ring::issue() try {
 
 const std::byte* Ring::acquire(int piece) {
   window_.check_acquire_range(piece);
-  if (!uploader_) {
+  if (!feeder_) {
     issue();
     window_.check_acquired(piece);
     copied_[static_cast<std::size_t>(piece)].wait_on(compute_);
@@ -320,15 +299,7 @@ const std::byte* Ring::acquire(int piece) {
     throw std::logic_error("Ring::acquire: piece " + std::to_string(piece) + " waits for piece " +
                            std::to_string(piece - window_.slots) + " to be released");
   }
-  {
-    std::unique_lock<std::mutex> lock(mu_);
-    if (!feeder_active_) {
-      feeder_active_ = true;
-      cv_feeder_.notify_one();
-    }
-    cv_main_.wait(lock, [&] { return feeder_issued_ > piece || feeder_error_ != nullptr || feeder_stop_; });
-    if (feeder_error_) std::rethrow_exception(feeder_error_);
-  }
+  feeder_->wait_issued(piece);
   copied_[static_cast<std::size_t>(piece)].wait_on(compute_);
   return slot(piece);
 }
@@ -337,18 +308,11 @@ void Ring::release(int piece) {
   window_.check_release(piece);
   freed_[static_cast<std::size_t>(piece)].record(compute_);
   ++window_.released;
-  if (!uploader_) {
+  if (!feeder_) {
     issue();
     return;
   }
-  std::exception_ptr err;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    feeder_released_ = window_.released;
-    err = feeder_error_;
-  }
-  cv_feeder_.notify_one();
-  if (err) std::rethrow_exception(err);
+  feeder_->notify_released(window_.released, true);
 }
 
 void Ring::release_nothrow(int piece) noexcept {
@@ -358,15 +322,11 @@ void Ring::release_nothrow(int piece) noexcept {
     return;
   }
   ++window_.released;
-  if (!uploader_) {
+  if (!feeder_) {
     try { issue(); } catch (...) { issue_error_ = std::current_exception(); }
     return;
   }
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    feeder_released_ = window_.released;
-  }
-  cv_feeder_.notify_one();
+  feeder_->notify_released(window_.released, false);
 }
 
 }

@@ -103,6 +103,7 @@ class PinnedUploader {
   void read_host_chunk(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
                        FilePlan plan);
   void upload_staged(void* dst_dev, const ByteSource& src, cudaStream_t stream);
+  void upload_bounce(void* dst_dev, const os::MappedFile* file, std::size_t file_offset, std::size_t bytes, cudaStream_t stream);
   void run_copy(std::byte* dst, const std::byte* src, std::size_t bytes);
   void run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
                   std::size_t align);

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -56,6 +57,113 @@ struct RingWindow {
     if (piece != released)
       throw std::logic_error("Ring::release: pieces are released in order, expected " + std::to_string(released));
   }
+};
+
+class RingFeeder {
+ public:
+  using UploadFn = std::function<void(int)>;
+  using OnErrorFn = std::function<void()>;
+
+  RingFeeder(int count, int slots, UploadFn upload, OnErrorFn on_error = {})
+      : count_(count), slots_(slots), upload_(std::move(upload)), on_error_(std::move(on_error)) {
+    thread_ = std::thread([this] { loop(); });
+  }
+  ~RingFeeder() noexcept { stop(); }
+  RingFeeder(const RingFeeder&) = delete;
+  RingFeeder& operator=(const RingFeeder&) = delete;
+
+  void prefetch() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      active_ = true;
+    }
+    cv_feeder_.notify_one();
+  }
+
+  void wait_issued(int piece) {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (!active_) {
+      active_ = true;
+      cv_feeder_.notify_one();
+    }
+    cv_main_.wait(lock, [&] { return issued_ > piece || error_ != nullptr || stop_; });
+    if (error_) std::rethrow_exception(error_);
+  }
+
+  void notify_released(int released, bool rethrow_error) {
+    std::exception_ptr err;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      released_ = released;
+      if (rethrow_error) err = error_;
+    }
+    cv_feeder_.notify_one();
+    if (err) std::rethrow_exception(err);
+  }
+
+  void stop() noexcept {
+    if (!thread_.joinable()) return;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_ = true;
+    }
+    cv_feeder_.notify_all();
+    thread_.join();
+  }
+
+  bool had_activity() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return issued_ > 0 || active_;
+  }
+
+ private:
+  void loop() noexcept {
+    try {
+      for (;;) {
+        int piece = -1;
+        {
+          std::unique_lock<std::mutex> lock(mu_);
+          cv_feeder_.wait(lock, [&] {
+            return stop_ || (active_ && issued_ < count_ && issued_ < released_ + slots_);
+          });
+          if (stop_ || issued_ >= count_) return;
+          piece = issued_;
+        }
+        upload_(piece);
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          ++issued_;
+        }
+        cv_main_.notify_all();
+      }
+    } catch (...) {
+      if (on_error_) {
+        try {
+          on_error_();
+        } catch (...) {
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        error_ = std::current_exception();
+      }
+      cv_main_.notify_all();
+    }
+  }
+
+  int count_ = 0;
+  int slots_ = 0;
+  UploadFn upload_;
+  OnErrorFn on_error_;
+  mutable std::mutex mu_;
+  std::condition_variable cv_feeder_;
+  std::condition_variable cv_main_;
+  std::thread thread_;
+  int issued_ = 0;
+  int released_ = 0;
+  bool active_ = false;
+  bool stop_ = false;
+  std::exception_ptr error_;
 };
 
 struct Copy {
@@ -220,17 +328,8 @@ class Ring {
   gpu::Stream copy_;
   std::exception_ptr issue_error_;
   int dev_ = 0;
-  std::mutex mu_;
-  std::condition_variable cv_feeder_;
-  std::condition_variable cv_main_;
-  std::thread feeder_;
-  int feeder_issued_ = 0;
-  int feeder_released_ = 0;
-  bool feeder_active_ = false;
-  bool feeder_stop_ = false;
-  std::exception_ptr feeder_error_;
+  std::unique_ptr<RingFeeder> feeder_;
   void upload_piece(int piece);
-  void feeder_loop() noexcept;
   void issue();
 };
 

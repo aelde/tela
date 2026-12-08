@@ -10,7 +10,6 @@
 #include "core/duty.h"
 #include "core/math.h"
 #include "core/os.h"
-#include "core/parse.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
@@ -940,7 +939,7 @@ struct Decoder::Impl {
     pinned = Pinned::unpinned(total_bytes);
     std::vector<std::byte> layer_stage;
     if (spill_layers) {
-      spill_session = std::make_shared<SpillSession>(spill_dir.empty() ? parse::default_spill_dir() : spill_dir, layers_bytes);
+      spill_session = SpillSession::open(spill_dir, layers_bytes);
       layer_stage.resize(slot_bytes);
       spilled_layers.reserve(k_dec_layers);
     }
@@ -1010,7 +1009,7 @@ struct Decoder::Impl {
         batch.clear();
       }
       if (spill_layers) {
-        spilled_layers.push_back(spill_session->write_host("vae_dec_l" + std::to_string(l), layer_stage.data(), slot_bytes));
+        spilled_layers.push_back(spill_session->write_host(layer_stage.data(), slot_bytes));
       }
     }
     st.advise_dontneed();

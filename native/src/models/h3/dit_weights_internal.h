@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/math.h"
-#include "core/parse.h"
 #include "core/spill_file.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
@@ -64,7 +63,7 @@ struct Load {
   void* alloc(std::size_t bytes, std::size_t align = 256, std::shared_ptr<const os::MappedFile> mapping = {},
               std::size_t file_offset = 0) const {
     if (!block_stage && !block_host_direct) return heap.alloc(bytes, align);
-    void* va = heap.alloc_unmapped(bytes, align, std::move(mapping), file_offset);
+    void* va = heap.alloc_unmapped(bytes, align, std::move(mapping), file_offset, block_spill && !block_host_direct);
     const std::size_t intra = reinterpret_cast<std::uintptr_t>(va) - (heap.base_address() + block_base_offset);
     if (intra + bytes > block_stage_bytes)
       throw std::runtime_error("model::load: unmapped block exceeds single-block staging buffer");
@@ -147,7 +146,7 @@ std::size_t block_header_bytes();
 void load_block_header(const Load& l, int i, Block& block);
 void download_stage_range(const Load& l, std::byte* host_dst, const std::byte* stage_src, std::size_t bytes);
 void save_stage_range(Model& model, const Load& l, std::size_t heap_off, const std::byte* stage_src,
-                      std::size_t bytes, std::string_view tag);
+                      std::size_t bytes);
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf);
 std::size_t load_arena_floor_bytes(const Model& model);
 
@@ -252,7 +251,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
     }
     w.block_span[i].header_bytes = model.heap.used() - w.block_offset[i];
     if (streamed_single_lin) {
-      save_stage_range(model, l, w.block_offset[i], stage_buf, w.block_span[i].header_bytes, "dit_hdr");
+      save_stage_range(model, l, w.block_offset[i], stage_buf, w.block_span[i].header_bytes);
       block = rebase_block_header(block, reinterpret_cast<std::uintptr_t>(stage_buf),
                                   model.heap.base_address() + w.block_offset[i]);
     }
@@ -265,7 +264,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
       w.block_span[i].linear_offset[j] = lin_off - w.block_offset[i];
       w.block_span[i].linear_bytes[j] = lin_bytes;
       if (streamed_single_lin) {
-        save_stage_range(model, l, lin_off, stage_buf, lin_bytes, "dit_lin");
+        save_stage_range(model, l, lin_off, stage_buf, lin_bytes);
         *slots[j] = rebase_linear(*slots[j], reinterpret_cast<std::uintptr_t>(stage_buf),
                                   model.heap.base_address() + lin_off);
       }

@@ -804,10 +804,7 @@ void test_concurrent_shared_mapped_file_read_direct() {
   } guard;
   os::set_host_ram_budget_bytes(std::size_t(16) << 30);
 
-  std::error_code root_ec;
-  const fs::path root = fs::is_directory("/var/tmp", root_ec)
-                            ? (fs::path("/var/tmp/tela-test") / (std::to_string(os::process_id()) + "-tsan_spill_direct"))
-                            : check::scratch("tsan_spill_direct");
+  const fs::path root = check::disk_scratch("tsan_spill_direct");
   std::error_code ec;
   fs::remove_all(root, ec);
 
@@ -820,7 +817,7 @@ void test_concurrent_shared_mapped_file_read_direct() {
 
   {
     SpillSession session(root);
-    const SpillRange r = session.write_host("shared_direct", payload.data(), payload.size());
+    const SpillRange r = session.write_host(payload.data(), payload.size());
     require(r.file != nullptr, "shared direct spill created");
 
     std::barrier sync_start(k_threads);
@@ -897,7 +894,7 @@ void test_concurrent_session_dirs_unique() {
       std::vector<std::byte> pat(8192, static_cast<std::byte>(t + 1));
       sync_start.arrive_and_wait();
       SpillSession session(root);
-      const SpillRange r = session.write_host("u", pat.data(), pat.size());
+      const SpillRange r = session.write_host(pat.data(), pat.size());
       require(r.file != nullptr && r.bytes == pat.size(), "unique session write succeeded");
       {
         std::lock_guard<std::mutex> lk(mu);
@@ -927,7 +924,7 @@ void test_concurrent_unlink_with_active_readers() {
   {
     auto session = std::make_shared<SpillSession>(root);
     session_dir = session->dir();
-    const SpillRange initial = session->write_host("init", pat.data(), pat.size());
+    const SpillRange initial = session->write_host(pat.data(), pat.size());
 
     std::barrier sync_start(k_threads);
     std::atomic<bool> ok{true};
@@ -941,7 +938,7 @@ void test_concurrent_unlink_with_active_readers() {
         } else if (t < 6) {
           for (int i = 0; i < 8; ++i) {
             try {
-              const SpillRange r = session->write_host("race", pat.data(), pat.size());
+              const SpillRange r = session->write_host(pat.data(), pat.size());
               if (r.bytes != pat.size()) ok.store(false, std::memory_order_relaxed);
             } catch (const std::runtime_error&) {
             }
@@ -976,7 +973,7 @@ void test_serve_free_racing_spill_heap_and_shutdown() {
   heap.set_spill_session(session);
   heap.reserve_host(std::size_t(1) << 20);
   std::vector<std::byte> pat(std::size_t(1) << 20, std::byte{0x7e});
-  const SpillRange r = session->write_host("blk", pat.data(), pat.size());
+  const SpillRange r = session->write_host(pat.data(), pat.size());
   heap.borrow_range(0, r.bytes, r.file, r.file_offset);
   session.reset();
 
@@ -1020,6 +1017,71 @@ void test_serve_free_racing_spill_heap_and_shutdown() {
   fs::remove_all(root, ec);
 }
 
+void test_ring_feeder_stress() {
+  constexpr int k_threads = 8;
+  std::barrier sync_start(k_threads);
+  std::atomic<bool> ok{true};
+  std::vector<std::thread> threads;
+  threads.reserve(k_threads);
+  for (int t = 0; t < k_threads; ++t) {
+    threads.emplace_back([&, t] {
+      sync_start.arrive_and_wait();
+      constexpr int k_pieces = 32;
+      constexpr int k_slots = 2;
+      std::array<std::atomic<int>, k_pieces> seen{};
+      for (auto& s : seen) s.store(0, std::memory_order_relaxed);
+      std::atomic<int> in_flight{0};
+      RingFeeder feeder(k_pieces, k_slots, [&](int piece) {
+        const int cur = in_flight.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (cur > k_slots) ok.store(false, std::memory_order_relaxed);
+        seen[static_cast<std::size_t>(piece)].store(piece + 1 + t, std::memory_order_release);
+      });
+      feeder.prefetch();
+      for (int p = 0; p < k_pieces; ++p) {
+        feeder.wait_issued(p);
+        if (seen[static_cast<std::size_t>(p)].load(std::memory_order_acquire) != p + 1 + t) {
+          ok.store(false, std::memory_order_relaxed);
+        }
+        in_flight.fetch_sub(1, std::memory_order_acq_rel);
+        feeder.notify_released(p + 1, true);
+      }
+      if (!feeder.had_activity()) ok.store(false, std::memory_order_relaxed);
+    });
+  }
+  for (auto& th : threads) th.join();
+  require(ok.load(std::memory_order_relaxed), "8 concurrent RingFeeders maintained strict slot window and ordering");
+
+  std::atomic<bool> cleanup_ran{false};
+  {
+    RingFeeder err_feeder(
+        16, 2,
+        [](int piece) {
+          if (piece == 5) throw std::runtime_error("injected_feeder_error");
+        },
+        [&] { cleanup_ran.store(true, std::memory_order_release); });
+    err_feeder.prefetch();
+    bool caught = false;
+    try {
+      for (int p = 0; p < 16; ++p) {
+        err_feeder.wait_issued(p);
+        err_feeder.notify_released(p + 1, true);
+      }
+    } catch (const std::runtime_error& ex) {
+      caught = std::string(ex.what()).find("injected_feeder_error") != std::string::npos;
+    }
+    require(caught, "RingFeeder propagated injected upload error to consumer");
+    require(cleanup_ran.load(std::memory_order_acquire), "RingFeeder invoked on_error cleanup");
+  }
+
+  {
+    RingFeeder early(64, 2, [](int) {});
+    early.prefetch();
+    early.wait_issued(0);
+    early.notify_released(1, false);
+    require(early.had_activity(), "early-stopped RingFeeder reports activity");
+  }
+}
+
 }
 
 int main() {
@@ -1036,5 +1098,6 @@ int main() {
     test_concurrent_session_dirs_unique();
     test_concurrent_unlink_with_active_readers();
     test_serve_free_racing_spill_heap_and_shutdown();
+    test_ring_feeder_stress();
   });
 }

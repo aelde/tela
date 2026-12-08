@@ -3,7 +3,9 @@
 #include "core/heap.h"
 #include "core/os.h"
 #include "core/pinned_uploader.h"
+#include "core/ring.h"
 #include "core/spill_file.h"
+#include "models/common/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -52,6 +54,25 @@ void verify_device_pattern(const void* dev_ptr, std::size_t bytes, std::uint32_t
   }
 }
 
+void test_heap_shadow_decommit_on_borrow(const fs::path& spill_root) {
+  constexpr std::size_t k_span = std::size_t(4) << 20;
+  auto session = std::make_shared<h3::SpillSession>(spill_root, k_span * 2);
+  h3::Heap heap;
+  heap.set_spill_session(session);
+  heap.reserve(std::size_t(32) << 20);
+  (void)heap.alloc_unmapped(k_span, 256, {}, 0, false);
+  std::byte* host_ptr = heap.host_mut_at(0, k_span);
+  std::memset(host_ptr, 0x5a, k_span);
+  const os::HostRangeResidency before = os::host_range_residency(host_ptr, k_span);
+  require(before.resident_bytes > 0, "Heap shadow pages resident after write");
+
+  std::vector<std::byte> payload(k_span, std::byte{0x33});
+  const h3::SpillRange r = session->write_host(payload.data(), payload.size());
+  heap.borrow_range(0, k_span, r.file, r.file_offset);
+  const os::HostRangeResidency after = os::host_range_residency(host_ptr, k_span);
+  require(after.resident_bytes == 0, "Heap::borrow_range decommits Heap shadow pages to 0 resident");
+}
+
 void test_large_multi_chunk_and_unborrowed_park(const fs::path& spill_root, h3::gpu::Stream& stream) {
   constexpr std::size_t k_big_bytes = std::size_t(80) << 20;
   constexpr std::size_t k_blk_bytes = std::size_t(64) << 20;
@@ -76,11 +97,11 @@ void test_large_multi_chunk_and_unborrowed_park(const fs::path& spill_root, h3::
 
     heap.align_granularity();
     const std::size_t big_off = heap.used();
-    (void)heap.alloc_unmapped(k_big_bytes, 256);
+    (void)heap.alloc_unmapped(k_big_bytes, 256, {}, 0, true);
     const std::size_t big_words = k_big_bytes / sizeof(std::uint32_t);
     fill_block_pattern<<<static_cast<unsigned>((big_words + 255) / 256), 256, 0, stream>>>(stage.ptr, big_words, 777u);
     CUDA_CHECK(cudaGetLastError());
-    heap.spill_device_range(big_off, k_big_bytes, stage.ptr, "big_80m", stream);
+    heap.spill_device_range(big_off, k_big_bytes, stage.ptr, stream);
     offsets.push_back(big_off);
     sizes.push_back(k_big_bytes);
     seeds.push_back(777u);
@@ -88,12 +109,12 @@ void test_large_multi_chunk_and_unborrowed_park(const fs::path& spill_root, h3::
     for (int i = 0; i < k_extra_blocks; ++i) {
       heap.align_granularity();
       const std::size_t off = heap.used();
-      (void)heap.alloc_unmapped(k_blk_bytes, 256);
+      (void)heap.alloc_unmapped(k_blk_bytes, 256, {}, 0, true);
       const std::size_t words = k_blk_bytes / sizeof(std::uint32_t);
       const std::uint32_t seed = static_cast<std::uint32_t>(i * 1009 + 13);
       fill_block_pattern<<<static_cast<unsigned>((words + 255) / 256), 256, 0, stream>>>(stage.ptr, words, seed);
       CUDA_CHECK(cudaGetLastError());
-      heap.spill_device_range(off, k_blk_bytes, stage.ptr, "blk_" + std::to_string(i), stream);
+      heap.spill_device_range(off, k_blk_bytes, stage.ptr, stream);
       offsets.push_back(off);
       sizes.push_back(k_blk_bytes);
       seeds.push_back(seed);
@@ -140,11 +161,11 @@ void test_mixed_partial_span_and_rollback(const fs::path& spill_root, h3::gpu::S
   h3::Heap heap;
   heap.set_spill_session(session);
   heap.reserve(std::size_t(64) << 20);
-  (void)heap.alloc_unmapped(k_total, 256);
+  (void)heap.alloc_unmapped(k_total, 256, {}, 0, true);
 
   std::vector<std::uint32_t> mid_host(part_words);
   for (std::size_t w = 0; w < part_words; ++w) mid_host[w] = static_cast<std::uint32_t>(w * 2654435761u + 222u);
-  const h3::SpillRange mid_range = session->write_host("mid", reinterpret_cast<const std::byte*>(mid_host.data()), k_part);
+  const h3::SpillRange mid_range = session->write_host(reinterpret_cast<const std::byte*>(mid_host.data()), k_part);
   heap.borrow_range(k_part, k_part, mid_range.file, mid_range.file_offset);
 
   test_gpu::DeviceBuf<std::uint32_t> stage(k_total / sizeof(std::uint32_t));
@@ -155,7 +176,7 @@ void test_mixed_partial_span_and_rollback(const fs::path& spill_root, h3::gpu::S
       stage.ptr + 2 * part_words, part_words, 333u);
   CUDA_CHECK(cudaGetLastError());
 
-  heap.spill_device_range(0, k_total, stage.ptr, "mixed", stream);
+  heap.spill_device_range(0, k_total, stage.ptr, stream);
   require(heap.borrowed_bytes() == k_total, "mixed partial-span fills prefix and suffix");
 
   heap.restore(stream);
@@ -167,14 +188,103 @@ void test_mixed_partial_span_and_rollback(const fs::path& spill_root, h3::gpu::S
 
   heap.align_granularity();
   const std::size_t fail_off = heap.used();
-  (void)heap.alloc_unmapped(k_part, 256);
+  (void)heap.alloc_unmapped(k_part, 256, {}, 0, true);
   const std::size_t borrowed_before = heap.borrowed_bytes();
   session->unlink_all();
-  require(!check::error_of([&] {
-            heap.spill_device_range(fail_off, k_part, stage.ptr, "after_unlink", stream);
-          }).empty(),
+  require(!check::error_of([&] { heap.spill_device_range(fail_off, k_part, stage.ptr, stream); }).empty(),
           "spill_device_range throws on closed session");
   require(heap.borrowed_bytes() == borrowed_before, "failed spill_device_range preserves borrowed_");
+}
+
+void test_restore_failure_rollback(const fs::path& spill_root, h3::gpu::Stream& stream) {
+  constexpr std::size_t k_span = std::size_t(4) << 20;
+  auto session = std::make_shared<h3::SpillSession>(spill_root, k_span * 2);
+  const fs::path shard_dir = session->dir();
+  h3::Heap heap;
+  heap.set_spill_session(session);
+  heap.reserve(std::size_t(32) << 20);
+  (void)heap.alloc_unmapped(k_span, 256, {}, 0, true);
+
+  std::vector<std::byte> payload(k_span, std::byte{0x6b});
+  const h3::SpillRange r = session->write_host(payload.data(), payload.size());
+  heap.borrow_range(0, k_span, r.file, r.file_offset);
+  require(heap.mapped() == 0, "unmapped borrowed heap starts with mapped == 0");
+
+  std::error_code ec;
+  for (const auto& entry : fs::directory_iterator(shard_dir, ec)) {
+    if (entry.is_regular_file(ec)) fs::resize_file(entry.path(), 0, ec);
+  }
+  require(!check::error_of([&] { heap.restore(stream); }).empty(), "restore throws on truncated spill shard");
+  require(heap.mapped() == 0, "failed restore rolls back mapped chunks to 0");
+  require(heap.borrowed_bytes() == k_span, "failed restore preserves borrowed_bytes");
+}
+
+void test_async_ring_with_spilled_ranges(const fs::path& spill_root, h3::gpu::Stream& stream) {
+  constexpr std::size_t k_slot = std::size_t(2) << 20;
+  constexpr std::size_t k_half = k_slot / 2;
+  constexpr int k_count = 8;
+
+  h3::SpillSession session(spill_root, k_slot * (k_count + 2));
+  h3::PinnedUploader uploader("l0_async_ring", std::size_t(1) << 20, 2);
+
+  std::vector<std::vector<std::uint32_t>> expected(k_count);
+  h3::Pieces pieces;
+  pieces.slot_bytes = k_slot;
+  pieces.copies.resize(k_count);
+
+  for (int i = 0; i < k_count; ++i) {
+    expected[i].resize(k_slot / sizeof(std::uint32_t));
+    const std::uint32_t seed = static_cast<std::uint32_t>(i * 997 + 5);
+    for (std::size_t w = 0; w < expected[i].size(); ++w) {
+      expected[i][w] = static_cast<std::uint32_t>(w * 2654435761u + seed);
+    }
+    const auto* raw = reinterpret_cast<const std::byte*>(expected[i].data());
+    if ((i & 1) == 0) {
+      const h3::SpillRange r = session.write_host(raw, k_slot);
+      pieces.copies[i] = {r.copy(0)};
+    } else {
+      const h3::SpillRange r0 = session.write_host(raw, k_half);
+      const h3::SpillRange r1 = session.write_host(raw + k_half, k_half);
+      pieces.copies[i] = {r0.copy(0), r1.copy(k_half)};
+    }
+  }
+
+  test_gpu::DeviceBuf<std::byte> dev_ring(2 * k_slot);
+  {
+    h3::Ring ring(pieces, 2, dev_ring.ptr, stream, &uploader);
+    ring.prefetch();
+    for (int i = 0; i < k_count; i += 2) {
+      auto pair = ring.lease_pair(i, i + 1);
+      verify_device_pattern(pair.first, k_slot, static_cast<std::uint32_t>(i * 997 + 5), stream, "ring_pair_first");
+      verify_device_pattern(pair.second, k_slot, static_cast<std::uint32_t>((i + 1) * 997 + 5), stream,
+                            "ring_pair_second");
+      pair.release();
+    }
+  }
+
+  {
+    h3::Ring early(pieces, 2, dev_ring.ptr, stream, &uploader);
+    early.prefetch();
+    auto g0 = early.lease(0);
+    verify_device_pattern(g0.ptr, k_slot, 5u, stream, "ring_early_unwind_p0");
+  }
+
+  {
+    h3::Pieces bad_pieces;
+    bad_pieces.slot_bytes = k_slot;
+    const h3::Copy good = pieces.copies[0][0];
+    const h3::Copy bad{good.host + good.file->size(), 0, good.bytes, good.file};
+    bad_pieces.copies = {{good}, {bad}};
+    h3::Ring bad_ring(bad_pieces, 2, dev_ring.ptr, stream, &uploader);
+    bad_ring.prefetch();
+    const std::string err = check::error_of([&] {
+      auto g0 = bad_ring.lease(0);
+      auto g1 = bad_ring.lease(1);
+      (void)g0;
+      (void)g1;
+    });
+    require(!err.empty(), "async Ring propagates feeder upload error");
+  }
 }
 
 void test_unaligned_upload_streamed_both_modes(const fs::path& spill_root, h3::gpu::Stream& stream) {
@@ -185,7 +295,7 @@ void test_unaligned_upload_streamed_both_modes(const fs::path& spill_root, h3::g
   }
 
   h3::SpillSession session(spill_root, k_file_bytes * 2);
-  const h3::SpillRange r = session.write_host("unaligned_src", payload.data(), payload.size());
+  const h3::SpillRange r = session.write_host(payload.data(), payload.size());
 
   const std::string prev_pin = os::env_var("H3_HOST_PIN_LIMIT_MB");
   struct PinEnvGuard {
@@ -220,11 +330,23 @@ void test_unaligned_upload_streamed_both_modes(const fs::path& spill_root, h3::g
   }
 }
 
+void test_vram_usable_bytes_l0() {
+  constexpr std::size_t k_gib = std::size_t(1) << 30;
+  constexpr std::size_t k_mib = std::size_t(1) << 20;
+  const std::size_t u3 = h3::vram::usable_bytes(0, 0, 3 * k_gib, 0);
+  require(u3 > 0 && u3 <= 3 * k_gib - h3::vram::k_ctx_overhead_bytes, "usable_bytes(3 GiB) bounded by cap - ctx");
+  require(h3::vram::usable_bytes(0, 0, 3 * k_gib, 100 * k_gib) == 0, "usable_bytes saturates to 0 on large fixed");
+  require(h3::vram::usable_bytes(0, 0, 128 * k_mib, 0) == 0, "usable_bytes clamps tiny cap to 0");
+  const std::size_t u0 = h3::vram::usable_bytes(0, 0, 0, 0);
+  const std::size_t u_owned = h3::vram::usable_bytes(0, k_gib, 0, 0);
+  require(u_owned >= u0, "usable_bytes adds owned_bytes to hardware free VRAM");
+}
+
 void run_test() {
   CUDA_CHECK(cudaFree(0));
   test_gpu::VramScope scope;
 
-  const fs::path spill_root = check::scratch("heap_fold_spill_l0");
+  const fs::path spill_root = check::disk_scratch("heap_fold_spill_l0");
   std::error_code ec;
   fs::remove_all(spill_root, ec);
 
@@ -235,9 +357,13 @@ void run_test() {
 
   {
     h3::gpu::Stream stream = h3::gpu::Stream::create();
+    test_heap_shadow_decommit_on_borrow(spill_root);
     test_large_multi_chunk_and_unborrowed_park(spill_root, stream);
     test_mixed_partial_span_and_rollback(spill_root, stream);
+    test_restore_failure_rollback(spill_root, stream);
+    test_async_ring_with_spilled_ranges(spill_root, stream);
     test_unaligned_upload_streamed_both_modes(spill_root, stream);
+    test_vram_usable_bytes_l0();
   }
 
   fs::remove_all(spill_root, ec);

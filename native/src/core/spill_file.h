@@ -11,7 +11,6 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -39,15 +38,15 @@ class SpillSession {
   static constexpr std::size_t k_max_shard_bytes = std::size_t(4) << 30;
 
   explicit SpillSession(const std::filesystem::path& spill_root, std::size_t min_free_bytes = 0);
+  static std::shared_ptr<SpillSession> open(const std::filesystem::path& spill_dir, std::size_t min_free_bytes = 0);
   ~SpillSession() noexcept;
   SpillSession(const SpillSession&) = delete;
   SpillSession& operator=(const SpillSession&) = delete;
   SpillSession(SpillSession&&) = delete;
   SpillSession& operator=(SpillSession&&) = delete;
 
-  SpillRange write_host(std::string_view tag, const std::byte* data, std::size_t bytes);
-  SpillRange write_device(std::string_view tag, const void* dev_ptr, std::size_t bytes,
-                          cudaStream_t stream, PinnedUploader& bounce);
+  SpillRange write_host(const std::byte* data, std::size_t bytes);
+  SpillRange write_device(const void* dev_ptr, std::size_t bytes, cudaStream_t stream, PinnedUploader& bounce);
 
   void unlink_all() noexcept;
   static void sweep_stale(const std::filesystem::path& spill_root) noexcept;
@@ -81,6 +80,7 @@ class SpillSession {
   };
 
   Reservation reserve_span(std::size_t bytes);
+  SpillRange finish_range(const Reservation& res, std::size_t bytes) noexcept;
   void finish_write() noexcept;
 
   mutable std::mutex mu_;

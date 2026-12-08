@@ -180,6 +180,113 @@ void check_embed_i8_scale_shapes_and_auto_pick() {
   fs::remove_all(dir, ec);
 }
 
+void check_w4_tight_ram_spill_and_cache_mmap() {
+  const fs::path root = check::disk_scratch("qwen3vl_w4_spill_test");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  fs::create_directories(root, ec);
+
+  const fs::path ckpt_path = root / "tiny_w4.safetensors";
+  const fs::path spill_dir = root / "spill";
+  const fs::path cache_dir = root / "cache";
+
+  te::Config cfg{};
+  cfg.hidden = 64;
+  cfg.layers = 2;
+  cfg.q_heads = 2;
+  cfg.kv_heads = 1;
+  cfg.head_dim = 32;
+  cfg.ffn = 128;
+  cfg.vocab = 16;
+  cfg.has_qk_norm = true;
+  cfg.has_final_norm = false;
+
+  std::vector<std::vector<std::byte>> backing;
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  auto add_i8 = [&](const std::string& name, int rows, int cols, std::uint32_t seed) {
+    std::vector<std::byte> buf(static_cast<std::size_t>(rows) * cols);
+    for (std::size_t i = 0; i < buf.size(); ++i) {
+      buf[i] = static_cast<std::byte>(static_cast<std::int8_t>(((i * 37u + seed) % 127u) - 63));
+    }
+    backing.push_back(std::move(buf));
+    tensors.push_back({name, {Dtype::i8, {rows, cols}, backing.back().data(), backing.back().size()}});
+    std::vector<std::byte> sbuf(static_cast<std::size_t>(rows) * sizeof(float));
+    auto* sp = reinterpret_cast<float*>(sbuf.data());
+    for (int r = 0; r < rows; ++r) sp[r] = 0.01f + 0.001f * float((r + seed) % 8);
+    backing.push_back(std::move(sbuf));
+    tensors.push_back({name + "_scale", {Dtype::f32, {rows, 1}, backing.back().data(), backing.back().size()}});
+  };
+  auto add_bf16 = [&](const std::string& name, int n, std::uint32_t seed) {
+    std::vector<std::byte> buf(static_cast<std::size_t>(n) * sizeof(__nv_bfloat16));
+    auto* ptr = reinterpret_cast<__nv_bfloat16*>(buf.data());
+    for (int i = 0; i < n; ++i) ptr[i] = __float2bfloat16(0.5f + 0.01f * float((i + seed) % 16));
+    backing.push_back(std::move(buf));
+    tensors.push_back({name, {Dtype::bf16, {n}, backing.back().data(), backing.back().size()}});
+  };
+
+  for (int l = 0; l < cfg.layers; ++l) {
+    const std::string p = "model.layers." + std::to_string(l) + ".";
+    add_i8(p + "self_attn.q_proj.weight", cfg.q_dim(), cfg.hidden, static_cast<std::uint32_t>(l * 10 + 1));
+    add_i8(p + "self_attn.k_proj.weight", cfg.kv_dim(), cfg.hidden, static_cast<std::uint32_t>(l * 10 + 2));
+    add_i8(p + "self_attn.v_proj.weight", cfg.kv_dim(), cfg.hidden, static_cast<std::uint32_t>(l * 10 + 3));
+    add_i8(p + "self_attn.o_proj.weight", cfg.hidden, cfg.q_dim(), static_cast<std::uint32_t>(l * 10 + 4));
+    add_i8(p + "mlp.gate_proj.weight", cfg.ffn, cfg.hidden, static_cast<std::uint32_t>(l * 10 + 5));
+    add_i8(p + "mlp.up_proj.weight", cfg.ffn, cfg.hidden, static_cast<std::uint32_t>(l * 10 + 6));
+    add_i8(p + "mlp.down_proj.weight", cfg.hidden, cfg.ffn, static_cast<std::uint32_t>(l * 10 + 7));
+    add_bf16(p + "input_layernorm.weight", cfg.hidden, static_cast<std::uint32_t>(l * 10 + 8));
+    add_bf16(p + "post_attention_layernorm.weight", cfg.hidden, static_cast<std::uint32_t>(l * 10 + 9));
+    add_bf16(p + "self_attn.q_norm.weight", cfg.head_dim, static_cast<std::uint32_t>(l * 10 + 10));
+    add_bf16(p + "self_attn.k_norm.weight", cfg.head_dim, static_cast<std::uint32_t>(l * 10 + 11));
+  }
+  write_safetensors(ckpt_path, tensors);
+
+  const std::string prev_cache = os::env_var("TELA_CACHE");
+  struct EnvGuard {
+    std::string prev_cache;
+    ~EnvGuard() noexcept {
+      os::clear_host_ram_budget_bytes();
+      if (prev_cache.empty()) os::unset_env("TELA_CACHE");
+      else os::set_env("TELA_CACHE", prev_cache.c_str());
+    }
+  } env_guard{prev_cache};
+  os::set_env("TELA_CACHE", cache_dir.string().c_str());
+
+  const Safetensors st(ckpt_path);
+
+  os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+  te::Host spilled = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
+  require(spilled.region == nullptr, "tight-RAM load_w4 spills without host Pinned region");
+  require(spilled.spill_session != nullptr && !spilled.mapped_files.empty(), "tight-RAM load_w4 owns SpillSession");
+  require(spilled.pieces.copies.size() == static_cast<std::size_t>(cfg.layers), "tight-RAM load_w4 piece count");
+
+  os::set_host_ram_budget_bytes(std::size_t(64) << 30);
+  te::Host ram_host = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
+  require(ram_host.region != nullptr, "roomy-RAM load_w4 populates Pinned region and writes W4 cache");
+
+  for (int l = 0; l < cfg.layers; ++l) {
+    const Copy& c_sp = spilled.pieces.copies[static_cast<std::size_t>(l)][0];
+    const Copy& c_ram = ram_host.pieces.copies[static_cast<std::size_t>(l)][0];
+    require(c_sp.file != nullptr && c_sp.bytes == c_ram.bytes, "spilled layer piece size matches RAM piece");
+    require(std::memcmp(c_sp.host, c_ram.host, c_sp.bytes) == 0, "spilled W4 layer bytes match RAM bit-for-bit");
+  }
+
+  os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+  te::Host cached = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
+  require(cached.region == nullptr && cached.spill_session == nullptr && cached.mapped_files.size() == 1,
+          "tight-RAM load_w4 hits W4CacheHeader mmap cache with zero spill session");
+  for (int l = 0; l < cfg.layers; ++l) {
+    const Copy& c_hit = cached.pieces.copies[static_cast<std::size_t>(l)][0];
+    const Copy& c_ram = ram_host.pieces.copies[static_cast<std::size_t>(l)][0];
+    require(c_hit.file != nullptr && c_hit.bytes == c_ram.bytes, "cached mmap piece size matches RAM piece");
+    require(std::memcmp(c_hit.host, c_ram.host, c_hit.bytes) == 0, "W4CacheHeader mmap piece matches RAM bit-for-bit");
+  }
+
+  spilled = {};
+  cached = {};
+  ram_host = {};
+  fs::remove_all(root, ec);
+}
+
 }
 
 int main() {
@@ -187,5 +294,6 @@ int main() {
     check_slot_layout_and_views();
     check_checkpoint_detection();
     check_embed_i8_scale_shapes_and_auto_pick();
+    check_w4_tight_ram_spill_and_cache_mmap();
   });
 }

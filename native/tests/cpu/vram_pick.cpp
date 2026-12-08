@@ -147,6 +147,7 @@ void check_sat_sub_and_budget_from_raw() {
   require(vram::budget_from_raw(64 * MiB) == 0, "budget_from_raw below min safety clamps to 0");
   require(vram::budget_from_raw(3 * GiB) == 3 * GiB - 192 * MiB, "budget_from_raw 3 GiB");
   require(vram::budget_from_raw(24 * GiB) == 24 * GiB - 512 * MiB, "budget_from_raw 24 GiB");
+  require(!check::error_of([] { (void)vram::usable_bytes(999, 0, 0, 0); }).empty(), "usable_bytes throws on invalid device");
 }
 
 }

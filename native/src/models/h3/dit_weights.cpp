@@ -480,11 +480,11 @@ void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
       if (l.block_d2h_ranges) {
         for (const auto& [off, len] : *l.block_d2h_ranges) {
           if (len > 0)
-            model.heap.spill_device_range(w.block_offset[i] + off, len, stage_buf + off, "dit_qscale", l.stream);
+            model.heap.spill_device_range(w.block_offset[i] + off, len, stage_buf + off, l.stream);
         }
         l.block_d2h_ranges->clear();
       } else {
-        model.heap.spill_device_range(w.block_offset[i], w.block_bytes[i], stage_buf, "dit_blk", l.stream);
+        model.heap.spill_device_range(w.block_offset[i], w.block_bytes[i], stage_buf, l.stream);
       }
     } else {
       std::byte* host_blk = model.heap.host_mut_at(w.block_offset[i]);
@@ -527,10 +527,10 @@ void download_stage_range(const Load& l, std::byte* host_dst, const std::byte* s
 }
 
 void save_stage_range(Model& model, const Load& l, std::size_t heap_off, const std::byte* stage_src,
-                      std::size_t bytes, std::string_view tag) {
+                      std::size_t bytes) {
   if (bytes == 0) return;
   if (l.block_spill) {
-    model.heap.spill_device_range(heap_off, bytes, stage_src, tag, l.stream);
+    model.heap.spill_device_range(heap_off, bytes, stage_src, l.stream);
     return;
   }
   download_stage_range(l, model.heap.host_mut_at(heap_off), stage_src, bytes);

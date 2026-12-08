@@ -325,7 +325,7 @@ inline std::size_t default_vram_budget_bytes() { return byte_env("TELA_VRAM_BUDG
 
 inline std::size_t default_ram_budget_bytes() {
   if (const std::size_t b = byte_env("TELA_RAM_BUDGET"); b > 0) return b;
-  return os::host_ram_budget_bytes();
+  return os::host_ram_env_bytes();
 }
 
 inline bool default_preload_codecs() { return bool_env("TELA_PRELOAD_CODECS").value_or(false); }

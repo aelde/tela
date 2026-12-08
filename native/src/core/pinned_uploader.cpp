@@ -219,13 +219,18 @@ void PinnedUploader::upload_streamed(void* dst_dev, const Copy& copy, cudaStream
     return;
   }
 
+  upload_bounce(dst_dev, copy.file, *offset, copy.bytes, stream);
+}
+
+void PinnedUploader::upload_bounce(void* dst_dev, const os::MappedFile* file, std::size_t file_offset,
+                                   std::size_t bytes, cudaStream_t stream) {
   auto* dst = static_cast<std::byte*>(dst_dev);
   auto* bounce = ensure_host_bounce();
-  for (std::size_t off = 0; off < copy.bytes;) {
-    const std::size_t chunk = std::min(k_host_bounce_bytes, copy.bytes - off);
-    const std::size_t file_off = *offset + off;
-    const FilePlan plan = plan_read(copy.file, file_off, chunk);
-    const std::size_t base_off = fill_from_file(bounce, copy.file, file_off, chunk, plan);
+  for (std::size_t off = 0; off < bytes;) {
+    const std::size_t chunk = std::min(k_host_bounce_bytes, bytes - off);
+    const std::size_t file_off = file_offset + off;
+    const FilePlan plan = plan_read(file, file_off, chunk);
+    const std::size_t base_off = fill_from_file(bounce, file, file_off, chunk, plan);
     CUDA_CHECK(cudaMemcpyAsync(dst + off, bounce + (file_off - base_off), chunk, cudaMemcpyHostToDevice, stream));
     gpu::sync_setup(stream);
     off += chunk;
@@ -261,17 +266,7 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
     for (std::size_t idx : order) {
       const DevCopy& c = copies[idx];
       if (c.src.file && c.src.file->prefers_cached_read()) {
-        auto* dst = static_cast<std::byte*>(c.dst_dev);
-        auto* bounce = ensure_host_bounce();
-        for (std::size_t off = 0; off < c.src.bytes;) {
-          const std::size_t chunk = std::min(k_host_bounce_bytes, c.src.bytes - off);
-          const std::size_t file_off = c.src.offset_bytes + off;
-          const FilePlan plan = plan_read(c.src.file, file_off, chunk);
-          const std::size_t base_off = fill_from_file(bounce, c.src.file, file_off, chunk, plan);
-          CUDA_CHECK(cudaMemcpyAsync(dst + off, bounce + (file_off - base_off), chunk, cudaMemcpyHostToDevice, stream));
-          gpu::sync_setup(stream);
-          off += chunk;
-        }
+        upload_bounce(c.dst_dev, c.src.file, c.src.offset_bytes, c.src.bytes, stream);
         needs_sync = false;
         continue;
       }

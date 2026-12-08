@@ -104,18 +104,13 @@ struct RamBudgetGuard {
   bool had_explicit = false;
   std::size_t prev_bytes = 0;
 
-  explicit RamBudgetGuard(const Options& opts, const Options* before = nullptr) noexcept {
-    if (opts.has_explicit_ram_budget) {
-      active = true;
-      had_explicit = before && before->has_explicit_ram_budget;
-      prev_bytes = before ? before->ram_budget_bytes : 0;
-      os::set_host_ram_budget_bytes(opts.ram_budget_bytes);
-    } else if (opts.has_reset) {
-      active = true;
-      had_explicit = before && before->has_explicit_ram_budget;
-      prev_bytes = before ? before->ram_budget_bytes : 0;
-      os::clear_host_ram_budget_bytes();
-    }
+  explicit RamBudgetGuard(const Options& opts, const Options* before = nullptr, bool is_fresh = false) noexcept {
+    if (!opts.has_explicit_ram_budget && !opts.has_reset && !is_fresh) return;
+    active = true;
+    had_explicit = before && before->has_explicit_ram_budget;
+    prev_bytes = before ? before->ram_budget_bytes : 0;
+    if (opts.has_explicit_ram_budget) os::set_host_ram_budget_bytes(opts.ram_budget_bytes);
+    else os::clear_host_ram_budget_bytes();
   }
   void commit() noexcept { active = false; }
   ~RamBudgetGuard() noexcept {
@@ -247,7 +242,7 @@ h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* 
 
 void set(h3_engine& e, const char* const* options, int count) {
   Options next = parse_with_auto_preset(options, count, e.options, true);
-  RamBudgetGuard ram_guard(next, &e.options);
+  RamBudgetGuard ram_guard(next, &e.options, !e.is_ready);
   try {
     const fs::path raw_ckpt = next.checkpoint;
     next.checkpoint = resolve_checkpoint(next, e.family);
@@ -355,7 +350,7 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   if (!out_path || !*out_path)
     throw std::runtime_error("h3_quantize_checkpoint: out_path must not be empty");
   Options opts = parse_with_auto_preset(options, count, {}, false);
-  RamBudgetGuard ram_guard(opts);
+  RamBudgetGuard ram_guard(opts, nullptr, true);
   opts.checkpoint = resolve_checkpoint(opts, nullptr);
   check_file(opts.checkpoint, "checkpoint");
 

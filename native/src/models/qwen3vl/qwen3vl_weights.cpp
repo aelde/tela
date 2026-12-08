@@ -1018,7 +1018,7 @@ PieceLayout measure_pieces(const Config& cfg, int v_pieces, WalkLayer&& walk_lay
 }
 
 void spill_vision_pieces(const Safetensors& checkpoint, const Config& cfg, int v_pieces, const PieceLayout& lay,
-                         Host& host, PinnedUploader& loader, std::string_view tag_prefix) {
+                         Host& host, PinnedUploader& loader) {
   if (v_pieces <= 0) return;
   std::size_t vis_total = 0;
   for (int p = 0; p < v_pieces; ++p) vis_total += round_up(lay.ends[std::size_t(p)], k_align);
@@ -1030,8 +1030,7 @@ void spill_vision_pieces(const Safetensors& checkpoint, const Config& cfg, int v
   loader.read_host_batch(to_host_copies(checkpoint, vp.jobs()));
   for (int p = 0; p < v_pieces; ++p) {
     const std::size_t bytes = lay.ends[std::size_t(p)];
-    SpillRange r = host.spill_session->write_host(std::string(tag_prefix) + "_v" + std::to_string(p),
-                                                  vis_buf.data() + lay.starts[std::size_t(p)], bytes);
+    SpillRange r = host.spill_session->write_host(vis_buf.data() + lay.starts[std::size_t(p)], bytes);
     host.pieces.copies[std::size_t(p)] = {r.copy()};
     host.mapped_files.push_back(std::move(r.file));
   }
@@ -1160,10 +1159,9 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPr
     host.nvfp4_scales_packed = true;
     host.nvfp4_has_pre_scale = has_pre_scale;
     load_final_norm(checkpoint, cfg, host);
-    host.spill_session =
-        std::make_shared<SpillSession>(spill_dir.empty() ? parse::default_spill_dir() : spill_dir, lay.total);
+    host.spill_session = SpillSession::open(spill_dir, lay.total);
     PinnedUploader loader("text_nvfp4_comfy_spill");
-    spill_vision_pieces(checkpoint, cfg, v_pieces, lay, host, loader, "qwen_nvfp4");
+    spill_vision_pieces(checkpoint, cfg, v_pieces, lay, host, loader);
     std::vector<std::byte> layer_buf(lay.slot);
     std::vector<HostCopy> copies;
     std::vector<ComfyCodeSlice> code_slices;
@@ -1176,7 +1174,7 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPr
       enqueue_comfy_nvfp4_layer(checkpoint, cfg, lm + "layers." + std::to_string(layer) + ".", layer_buf.data(),
                                 has_pre_scale, copies, code_slices, scale_jobs, pre_scale_jobs);
       run_comfy_nvfp4_jobs(loader, copies, code_slices, scale_jobs, pre_scale_jobs);
-      SpillRange r = host.spill_session->write_host("qwen_nvfp4_l" + std::to_string(layer), layer_buf.data(), bytes);
+      SpillRange r = host.spill_session->write_host(layer_buf.data(), bytes);
       host.pieces.copies[std::size_t(v_pieces + layer)] = {r.copy()};
       host.mapped_files.push_back(std::move(r.file));
       if ((layer + 1) % 4 == 0) release_checkpoint_pages(checkpoint);
@@ -1745,10 +1743,9 @@ Host load_w4(const Safetensors& checkpoint, const Config& cfg, const fs::path& c
       }
       host.mapped_files.push_back(std::move(mf));
     } else {
-      host.spill_session =
-          std::make_shared<SpillSession>(spill_dir.empty() ? parse::default_spill_dir() : spill_dir, lay.total);
+      host.spill_session = SpillSession::open(spill_dir, lay.total);
       PinnedUploader loader("text_w4_pack_spill");
-      spill_vision_pieces(checkpoint, cfg, v_pieces, lay, host, loader, "text_w4");
+      spill_vision_pieces(checkpoint, cfg, v_pieces, lay, host, loader);
       std::vector<std::byte> layer_buf(lay.slot);
       for (int layer = 0; layer < cfg.layers; ++layer) {
         const std::size_t idx = std::size_t(v_pieces + layer);
@@ -1761,7 +1758,7 @@ Host load_w4(const Safetensors& checkpoint, const Config& cfg, const fs::path& c
         w4_jobs.reserve(7);
         walk_layer_w4(loading, v_pieces + layer, lm + "layers." + std::to_string(layer) + ".", cfg, &w4_jobs);
         run_w4_pack_jobs(checkpoint, loader, loading.jobs(), w4_jobs);
-        SpillRange r = host.spill_session->write_host("text_w4_l" + std::to_string(layer), layer_buf.data(), bytes);
+        SpillRange r = host.spill_session->write_host(layer_buf.data(), bytes);
         host.pieces.copies[idx] = {r.copy()};
         host.mapped_files.push_back(std::move(r.file));
         if ((layer + 1) % 4 == 0) release_checkpoint_pages(checkpoint);

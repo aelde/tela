@@ -168,7 +168,7 @@ add_library(h3_vram STATIC
   src/models/common/vram.cpp
 )
 target_include_directories(h3_vram PUBLIC src)
-target_link_libraries(h3_vram PUBLIC CUDA::cudart)
+target_link_libraries(h3_vram PUBLIC h3_core CUDA::cudart)
 h3_apply_warnings(h3_vram)
 
 add_library(h3_common STATIC
@@ -552,7 +552,7 @@ if(H3_TESTS)
   h3_add_test(l0 text_encoder_kernels tests/l0/text_encoder_kernels.cpp h3_qwen3vl)
   h3_add_test(l0 vae_dec_attn tests/l0/vae_dec_attn.cpp h3_video_vae)
   h3_add_test(l0 head_group_attn tests/l0/head_group_attn.cu h3_kernels h3_nn h3_lora h3_plan)
-  h3_add_test(l0 heap_fold_spill_under_cgroup tests/l0/heap_fold_spill_under_cgroup.cu h3_core)
+  h3_add_test(l0 heap_fold_spill_under_cgroup tests/l0/heap_fold_spill_under_cgroup.cu h3_core h3_vram)
 
   h3_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp h3_audio_vae)
   h3_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp h3_audio_vae)

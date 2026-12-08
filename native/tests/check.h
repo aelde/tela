@@ -134,6 +134,16 @@ inline std::filesystem::path scratch(const std::string& name) {
   return dir / (std::to_string(h3::os::process_id()) + "-" + name);
 }
 
+inline std::filesystem::path disk_scratch(const std::string& name) {
+  std::error_code ec;
+  if (std::filesystem::is_directory("/var/tmp", ec)) {
+    const std::filesystem::path dir = std::filesystem::path("/var/tmp/tela-test");
+    std::filesystem::create_directories(dir, ec);
+    if (!ec) return dir / (std::to_string(h3::os::process_id()) + "-" + name);
+  }
+  return scratch(name);
+}
+
 class ScratchDir {
  public:
   std::filesystem::path dir;

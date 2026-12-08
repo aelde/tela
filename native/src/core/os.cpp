@@ -3,6 +3,7 @@
 #include "core/math.h"
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -69,11 +70,37 @@ std::optional<std::size_t> parse_env_mb_bytes(const char* name) noexcept {
 constexpr std::size_t k_ram_budget_unset = std::numeric_limits<std::size_t>::max();
 std::atomic<std::size_t> g_host_ram_budget_bytes{k_ram_budget_unset};
 
+std::optional<std::size_t> parse_budget_env_str(std::string_view raw) noexcept {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+  if (raw.empty()) return std::nullopt;
+  std::string low(raw);
+  for (char& c : low)
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  if (low == "auto") return std::size_t(0);
+  std::size_t mult = std::size_t(1) << 30;
+  std::string_view num = low;
+  if (num.ends_with("gib")) { mult = std::size_t(1) << 30; num.remove_suffix(3); }
+  else if (num.ends_with("gb")) { mult = std::size_t(1) << 30; num.remove_suffix(2); }
+  else if (num.ends_with("g")) { mult = std::size_t(1) << 30; num.remove_suffix(1); }
+  else if (num.ends_with("mib")) { mult = std::size_t(1) << 20; num.remove_suffix(3); }
+  else if (num.ends_with("mb")) { mult = std::size_t(1) << 20; num.remove_suffix(2); }
+  else if (num.ends_with("m")) { mult = std::size_t(1) << 20; num.remove_suffix(1); }
+  else return std::nullopt;
+  if (num.empty()) return std::nullopt;
+  char* end = nullptr;
+  const std::string buf(num);
+  const double v = std::strtod(buf.c_str(), &end);
+  if (!end || *end != '\0' || !(v > 0.0) || !std::isfinite(v)) return std::nullopt;
+  const double bytes = v * static_cast<double>(mult);
+  if (bytes >= static_cast<double>(std::numeric_limits<std::size_t>::max())) return std::numeric_limits<std::size_t>::max();
+  return static_cast<std::size_t>(bytes);
+}
+
 std::size_t host_mem_override_bytes() noexcept {
   const std::size_t explicit_bytes = g_host_ram_budget_bytes.load(std::memory_order_acquire);
   if (explicit_bytes != k_ram_budget_unset) return explicit_bytes;
-  const auto parsed = parse_env_mb_bytes("H3_HOST_RAM_MB");
-  return parsed && *parsed > 0 ? *parsed : 0;
+  return host_ram_env_bytes();
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -480,7 +507,7 @@ struct MappedFile::DirectState {
   int direct_fd = -1;
 #  ifdef __linux__
   std::once_flag cached_open_once;
-  int cached_fd = -1;
+  std::atomic<int> cached_fd{-1};
   std::once_flag cache_fit_once;
   bool cold_use_cached = false;
 #  endif
@@ -492,7 +519,8 @@ struct MappedFile::DirectState {
 #else
     if (direct_fd >= 0) ::close(direct_fd);
 #  ifdef __linux__
-    if (cached_fd >= 0) ::close(cached_fd);
+    const int cfd = cached_fd.load(std::memory_order_acquire);
+    if (cfd >= 0) ::close(cfd);
 #  endif
 #endif
   }
@@ -634,7 +662,7 @@ void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const no
     ::madvise(const_cast<std::byte*>(data_) + begin, end - begin, MADV_DONTNEED);
 #ifdef __linux__
     if (direct_ && !path_.empty()) {
-      const int existing = direct_->cached_fd;
+      const int existing = direct_->cached_fd.load(std::memory_order_acquire);
       if (existing >= 0) {
         (void)::posix_fadvise(existing, static_cast<off_t>(begin), static_cast<off_t>(end - begin),
                               POSIX_FADV_DONTNEED);
@@ -1001,10 +1029,10 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
       const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
       if (fd >= 0) {
         (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-        direct_->cached_fd = fd;
+        direct_->cached_fd.store(fd, std::memory_order_release);
       }
     });
-    const int fd = direct_->cached_fd;
+    const int fd = direct_->cached_fd.load(std::memory_order_acquire);
     if (fd >= 0) {
       auto* out = static_cast<std::byte*>(dst);
       std::size_t rem = bytes;
@@ -1467,6 +1495,12 @@ std::size_t host_mem_total_bytes() noexcept { return host_mem_info().total_bytes
 
 std::size_t host_mem_available_bytes() noexcept { return host_mem_info().available_bytes; }
 
+std::size_t host_ram_env_bytes() noexcept {
+  if (const auto b = parse_budget_env_str(env_var("TELA_RAM_BUDGET"))) return *b;
+  const auto parsed = parse_env_mb_bytes("H3_HOST_RAM_MB");
+  return parsed && *parsed > 0 ? *parsed : 0;
+}
+
 std::size_t host_ram_budget_bytes() noexcept { return host_mem_override_bytes(); }
 
 void set_host_ram_budget_bytes(std::size_t bytes) noexcept {
@@ -1593,19 +1627,6 @@ void sync_file(std::FILE* fp, const fs::path& path) {
 #endif
 }
 
-void drop_file_cache(std::FILE* fp) noexcept {
-#ifdef __linux__
-  if (!fp) return;
-  const int fd = ::fileno(fp);
-  if (fd >= 0) {
-    (void)::fdatasync(fd);
-    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-  }
-#else
-  (void)fp;
-#endif
-}
-
 DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) : path_(path) {
   if (preallocate_bytes == 0 || (preallocate_bytes & (k_align_bytes - 1)) != 0)
     throw std::invalid_argument("DirectWriter: preallocate_bytes must be a positive 4096B multiple");
@@ -1626,20 +1647,20 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
                              std::to_string(err) + "); pass --spill-dir <dir>");
   }
   handle_ = h;
-  is_direct_ = false;
+  is_direct_.store(false, std::memory_order_release);
 #else
   int fd = -1;
 #ifdef __linux__
   fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC | O_DIRECT, 0600);
   if (fd >= 0) {
-    is_direct_ = true;
+    is_direct_.store(true, std::memory_order_release);
   } else if (errno == EINVAL || errno == EOPNOTSUPP) {
     fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
-    is_direct_ = false;
+    is_direct_.store(false, std::memory_order_release);
   }
 #else
   fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
-  is_direct_ = false;
+  is_direct_.store(false, std::memory_order_release);
 #endif
   if (fd < 0) {
     throw std::runtime_error("DirectWriter: cannot create " + path.string() + ": " + std::strerror(errno) +
@@ -1664,7 +1685,7 @@ DirectWriter::DirectWriter(DirectWriter&& other) noexcept
 #else
       fd_(std::exchange(other.fd_, -1)),
 #endif
-      is_direct_(std::exchange(other.is_direct_, false)) {}
+      is_direct_(other.is_direct_.exchange(false, std::memory_order_acq_rel)) {}
 
 DirectWriter& DirectWriter::operator=(DirectWriter&& other) noexcept {
   if (this != &other) {
@@ -1675,7 +1696,7 @@ DirectWriter& DirectWriter::operator=(DirectWriter&& other) noexcept {
 #else
     fd_ = std::exchange(other.fd_, -1);
 #endif
-    is_direct_ = std::exchange(other.is_direct_, false);
+    is_direct_.store(other.is_direct_.exchange(false, std::memory_order_acq_rel), std::memory_order_release);
   }
   return *this;
 }
@@ -1692,7 +1713,7 @@ void DirectWriter::close() noexcept {
     fd_ = -1;
   }
 #endif
-  is_direct_ = false;
+  is_direct_.store(false, std::memory_order_release);
 }
 
 void DirectWriter::pwrite_aligned(std::size_t aligned_offset, const void* aligned_buf, std::size_t aligned_bytes) {
@@ -1725,10 +1746,9 @@ void DirectWriter::pwrite_aligned(std::size_t aligned_offset, const void* aligne
     }
     if (n < 0 && errno == EINTR) continue;
 #ifdef __linux__
-    if (n < 0 && errno == EINVAL && is_direct_) {
+    if (n < 0 && errno == EINVAL && is_direct_.exchange(false, std::memory_order_acq_rel)) {
       const int flags = ::fcntl(fd_, F_GETFL);
       if (flags >= 0) (void)::fcntl(fd_, F_SETFL, flags & ~O_DIRECT);
-      is_direct_ = false;
       continue;
     }
 #endif
@@ -1745,7 +1765,7 @@ void DirectWriter::write_at(std::size_t aligned_offset, const void* src, std::si
     throw std::invalid_argument("DirectWriter::write_at: offset must be 4096B aligned");
   const auto* p = static_cast<const std::byte*>(src);
   const bool src_aligned = (reinterpret_cast<std::uintptr_t>(p) & (k_align_bytes - 1)) == 0;
-  if (src_aligned || !is_direct_) {
+  if (src_aligned || !is_direct_.load(std::memory_order_acquire)) {
     const std::size_t full = bytes & ~(k_align_bytes - 1);
     if (full > 0) pwrite_aligned(aligned_offset, p, full);
     const std::size_t rem = bytes - full;
@@ -1774,7 +1794,7 @@ void DirectWriter::write_at(std::size_t aligned_offset, const void* src, std::si
 }
 
 void DirectWriter::flush_range(std::size_t aligned_offset, std::size_t aligned_bytes) noexcept {
-  if (is_direct_ || aligned_bytes == 0) return;
+  if (is_direct_.load(std::memory_order_acquire) || aligned_bytes == 0) return;
 #ifdef _WIN32
   (void)aligned_offset;
   if (handle_) (void)FlushFileBuffers(static_cast<HANDLE>(handle_));

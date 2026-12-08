@@ -22,16 +22,22 @@ namespace fs = std::filesystem;
 namespace os = h3::os;
 
 struct RamBudgetGuard {
-  std::string prev_env;
-  bool had_env = false;
+  std::string prev_mb;
+  std::string prev_tela;
+  bool had_mb = false;
+  bool had_tela = false;
   RamBudgetGuard() {
-    prev_env = os::env_var("H3_HOST_RAM_MB");
-    had_env = !prev_env.empty();
+    prev_mb = os::env_var("H3_HOST_RAM_MB");
+    prev_tela = os::env_var("TELA_RAM_BUDGET");
+    had_mb = !prev_mb.empty();
+    had_tela = !prev_tela.empty();
   }
   ~RamBudgetGuard() noexcept {
     os::clear_host_ram_budget_bytes();
-    if (had_env) os::set_env("H3_HOST_RAM_MB", prev_env.c_str());
+    if (had_mb) os::set_env("H3_HOST_RAM_MB", prev_mb.c_str());
     else os::unset_env("H3_HOST_RAM_MB");
+    if (had_tela) os::set_env("TELA_RAM_BUDGET", prev_tela.c_str());
+    else os::unset_env("TELA_RAM_BUDGET");
   }
 };
 
@@ -66,7 +72,7 @@ void test_alignment_and_lifecycle() {
     require(fs::is_directory(session_dir), "session dir created");
 
     const std::vector<std::byte> payload = make_pattern(13579, 7);
-    const h3::SpillRange r = session->write_host("blk_0", payload.data(), payload.size());
+    const h3::SpillRange r = session->write_host(payload.data(), payload.size());
     require(r.file != nullptr, "write_host returns MappedFile");
     require(r.file_offset % h3::SpillSession::k_align_bytes == 0, "file_offset 4096B aligned");
     require(r.file->size() % h3::SpillSession::k_align_bytes == 0, "spill file size 4096B aligned");
@@ -87,7 +93,7 @@ void test_alignment_and_lifecycle() {
     h3::SpillSession session(root);
     unwind_dir = session.dir();
     const std::vector<std::byte> payload = make_pattern(8192, 19);
-    const h3::SpillRange r = session.write_host("unwind", payload.data(), payload.size());
+    const h3::SpillRange r = session.write_host(payload.data(), payload.size());
     require(r.file != nullptr, "unwind spill created");
     throw std::runtime_error("simulated unwind");
   } catch (const std::runtime_error&) {
@@ -99,28 +105,18 @@ void test_alignment_and_lifecycle() {
   fs::remove_all(root, ec);
 }
 
-fs::path disk_scratch(const std::string& name) {
-  std::error_code ec;
-  if (fs::is_directory("/var/tmp", ec)) {
-    const fs::path dir = fs::path("/var/tmp/tela-test") / (std::to_string(os::process_id()) + "-" + name);
-    fs::create_directories(dir, ec);
-    if (!ec) return dir;
-  }
-  return check::scratch(name);
-}
-
 void test_o_direct_bypasses_page_cache() {
   RamBudgetGuard guard;
   os::set_host_ram_budget_bytes(std::size_t(16) << 30);
 
-  const fs::path root = disk_scratch("spill_odirect_root");
+  const fs::path root = check::disk_scratch("spill_odirect_root");
   std::error_code ec;
   fs::remove_all(root, ec);
 
   {
     h3::SpillSession session(root, std::size_t(4) << 20);
     const std::vector<std::byte> payload = make_pattern(std::size_t(2) << 20, 41);
-    const h3::SpillRange r = session.write_host("direct_blk", payload.data(), payload.size());
+    const h3::SpillRange r = session.write_host(payload.data(), payload.size());
     require(r.file != nullptr, "direct write_host returns MappedFile");
     const bool cached_after_write = r.file->is_cached(r.file_offset, r.bytes);
 
@@ -164,13 +160,14 @@ void test_decommit_and_close_before_unlink() {
 
     const std::vector<std::byte> a = make_pattern(k_span, 11);
     const std::vector<std::byte> b = make_pattern(k_span, 23);
-    const h3::SpillRange ra = session->write_host("span_a", a.data(), a.size());
-    const h3::SpillRange rb = session->write_host("span_b", b.data(), b.size());
+    h3::SpillRange ra = session->write_host(a.data(), a.size());
+    h3::SpillRange rb = session->write_host(b.data(), b.size());
     wp_a = ra.file;
     wp_b = rb.file;
 
     heap.borrow_range(k_span, k_span, rb.file, rb.file_offset);
     heap.borrow_range(0, k_span, ra.file, ra.file_offset);
+    const long refs_while_borrowed = ra.file.use_count();
 
     require(heap.borrowed_bytes() == 2 * k_span, "borrowed_bytes equals sum of sorted spans");
     require(!check::error_of([&] { heap.borrow_range(k_span / 2, 4096, ra.file, 0); }).empty(),
@@ -182,6 +179,10 @@ void test_decommit_and_close_before_unlink() {
     heap.reset();
     require(heap.borrowed_bytes() == 0, "reset clears borrowed spans");
     require(heap.spill_session() == nullptr, "reset releases heap spill session");
+    require(ra.file.use_count() < refs_while_borrowed, "reset drops Heap MappedFile ref while session alive");
+    ra = {};
+    rb = {};
+    require(!wp_a.expired() && !wp_b.expired(), "session still owns shard mappings before teardown");
     session.reset();
   }
   require(wp_a.expired() && wp_b.expired(), "MappedFiles expired before SpillSession unlinked");
@@ -196,21 +197,21 @@ void test_mid_write_failure_and_boundaries() {
 
   h3::SpillSession session(root);
   const std::vector<std::byte> payload = make_pattern(4096, 3);
-  const h3::SpillRange zhost = session.write_host("zero", payload.data(), 0);
+  const h3::SpillRange zhost = session.write_host(payload.data(), 0);
   require(zhost.file == nullptr && zhost.bytes == 0, "write_host zero bytes returns empty range");
-  require(!check::error_of([&] { (void)session.write_host("null", nullptr, 4096); }).empty(),
+  require(!check::error_of([&] { (void)session.write_host(nullptr, 4096); }).empty(),
           "write_host null ptr throws");
   require(!check::error_of([&] {
-            (void)session.write_host("overflow", payload.data(), std::numeric_limits<std::size_t>::max());
+            (void)session.write_host(payload.data(), std::numeric_limits<std::size_t>::max());
           }).empty(),
           "write_host SIZE_MAX overflows checked_align_up");
   h3::PinnedUploader dummy_up("bounds", std::size_t(1) << 20, 1);
-  const h3::SpillRange zdev = session.write_device("zero", payload.data(), 0, nullptr, dummy_up);
+  const h3::SpillRange zdev = session.write_device(payload.data(), 0, nullptr, dummy_up);
   require(zdev.file == nullptr && zdev.bytes == 0, "write_device zero bytes returns empty range");
-  require(!check::error_of([&] { (void)session.write_device("null", nullptr, 4096, nullptr, dummy_up); }).empty(),
+  require(!check::error_of([&] { (void)session.write_device(nullptr, 4096, nullptr, dummy_up); }).empty(),
           "write_device null ptr throws");
 
-  const h3::SpillRange ok = session.write_host("valid", payload.data(), payload.size());
+  const h3::SpillRange ok = session.write_host(payload.data(), payload.size());
   require(ok.file != nullptr, "valid write_host succeeds before close");
 
   h3::Heap heap;
@@ -222,7 +223,7 @@ void test_mid_write_failure_and_boundaries() {
   require(heap.borrowed_bytes() == 0, "rejected borrow_range leaves borrowed_ empty");
 
   session.unlink_all();
-  require(!check::error_of([&] { (void)session.write_host("after_close", payload.data(), payload.size()); }).empty(),
+  require(!check::error_of([&] { (void)session.write_host(payload.data(), payload.size()); }).empty(),
           "write_host on closed session throws");
   fs::remove_all(root, ec);
 }
@@ -241,7 +242,7 @@ void test_spill_fd_budget_bound() {
     ranges.reserve(k_spans);
     for (std::size_t i = 0; i < k_spans; ++i) {
       const std::vector<std::byte> pat = make_pattern(k_span_bytes, static_cast<std::uint32_t>(i + 1));
-      ranges.push_back(session.write_host("s", pat.data(), pat.size()));
+      ranges.push_back(session.write_host(pat.data(), pat.size()));
     }
     require(session.written_bytes() == k_spans * k_span_bytes, "written_bytes sums all 600 spans");
     const std::size_t fds_during = count_open_fds();
@@ -294,12 +295,23 @@ void test_failfast_and_stale_sweep() {
   fs::remove_all(root, ec);
 }
 
-void test_ram_budget_tri_state_and_prefers_nvme_spill() {
+void test_ram_budget_tri_state_and_tela_env() {
   RamBudgetGuard guard;
   os::unset_env("H3_HOST_RAM_MB");
+  os::unset_env("TELA_RAM_BUDGET");
   os::clear_host_ram_budget_bytes();
   const os::HostMemInfo real_mem = os::host_mem_info();
   require(real_mem.total_bytes > 0, "real host_mem_info total > 0");
+
+  os::set_env("TELA_RAM_BUDGET", "8gb");
+  require(os::host_ram_env_bytes() == (std::size_t(8) << 30), "TELA_RAM_BUDGET parsed by host_ram_env_bytes");
+  require(os::host_mem_info().total_bytes <= (std::size_t(8) << 30), "TELA_RAM_BUDGET caps host_mem_info");
+  require(os::prefers_nvme_spill(), "TELA_RAM_BUDGET=8gb enables prefers_nvme_spill");
+
+  os::set_env("H3_HOST_RAM_MB", "4096");
+  os::set_env("TELA_RAM_BUDGET", "auto");
+  require(os::host_ram_env_bytes() == 0, "TELA_RAM_BUDGET=auto overrides H3_HOST_RAM_MB");
+  os::unset_env("TELA_RAM_BUDGET");
 
   os::set_env("H3_HOST_RAM_MB", "8192");
   require(os::host_mem_info().total_bytes <= (std::size_t(8) << 30), "env H3_HOST_RAM_MB caps host_mem_info");
@@ -320,6 +332,10 @@ void test_ram_budget_tri_state_and_prefers_nvme_spill() {
   require(os::prefers_nvme_spill(), "prefers_nvme_spill true under 16 GiB cap");
   require(os::MappedFile::prefers_file_backed_tail(), "prefers_file_backed_tail true under 16 GiB cap");
 
+  os::unset_env("H3_HOST_RAM_MB");
+  require(os::host_ram_env_bytes() == 0, "host_ram_env_bytes never reads runtime g_host_ram_budget_bytes");
+
+  os::set_env("H3_HOST_RAM_MB", "8192");
   os::clear_host_ram_budget_bytes();
   require(os::host_mem_info().total_bytes <= (std::size_t(8) << 30),
           "clear_host_ram_budget_bytes restores H3_HOST_RAM_MB fallback");
@@ -331,7 +347,11 @@ void test_ram_budget_tri_state_and_prefers_nvme_spill() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 3 && std::strcmp(argv[1], "--sweep-dir") == 0) {
+    h3::SpillSession::sweep_stale(fs::path(argv[2]));
+    return 0;
+  }
   return check::run("spill_file_lifecycle_and_stale_sweep", [] {
     test_alignment_and_lifecycle();
     test_o_direct_bypasses_page_cache();
@@ -339,6 +359,6 @@ int main() {
     test_mid_write_failure_and_boundaries();
     test_spill_fd_budget_bound();
     test_failfast_and_stale_sweep();
-    test_ram_budget_tri_state_and_prefers_nvme_spill();
+    test_ram_budget_tri_state_and_tela_env();
   });
 }

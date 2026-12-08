@@ -135,14 +135,24 @@ def check_sigint_stale_sweep(build_dir: Path) -> dict[str, object]:
     try:
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         stale_dir = spill_root / f"run_{child.pid}_sigint"
+        live_dir = spill_root / f"run_{os.getpid()}_live"
         stale_dir.mkdir(parents=True, exist_ok=True)
+        live_dir.mkdir(parents=True, exist_ok=True)
         (stale_dir / "shard_0.spill").write_bytes(b"stale")
         child.send_signal(signal.SIGINT)
         child.wait(timeout=5.0)
-        res = run_cmd([str(spill_test)], env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, timeout=60.0)
+        res = run_cmd(
+            [str(spill_test), "--sweep-dir", str(spill_root)],
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+            timeout=60.0,
+        )
         if res.returncode != 0:
-            raise AssertionError(f"spill_file test failed: {res.stdout}\n{res.stderr}")
-        return {"sigint_child_rc": child.returncode, "spill_test_passed": True}
+            raise AssertionError(f"spill_file sweep failed: {res.stdout}\n{res.stderr}")
+        if stale_dir.exists():
+            raise AssertionError(f"stale SIGINT dir was not swept: {stale_dir}")
+        if not live_dir.exists():
+            raise AssertionError(f"live PID dir was erroneously swept: {live_dir}")
+        return {"sigint_child_rc": child.returncode, "stale_dir_swept": True, "live_dir_spared": True}
     finally:
         shutil.rmtree(spill_root, ignore_errors=True)
 

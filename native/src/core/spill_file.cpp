@@ -1,6 +1,7 @@
 #include "core/spill_file.h"
 
 #include "core/math.h"
+#include "core/parse.h"
 #include "core/pinned_uploader.h"
 
 #include <algorithm>
@@ -80,6 +81,10 @@ SpillSession::SpillSession(const fs::path& spill_root, std::size_t min_free_byte
   fs::remove(probe, ec);
 }
 
+std::shared_ptr<SpillSession> SpillSession::open(const fs::path& spill_dir, std::size_t min_free_bytes) {
+  return std::make_shared<SpillSession>(spill_dir.empty() ? parse::default_spill_dir() : spill_dir, min_free_bytes);
+}
+
 SpillSession::~SpillSession() noexcept {
   unlink_all();
   if (!dir_.empty()) {
@@ -136,18 +141,22 @@ SpillSession::Reservation SpillSession::reserve_span(std::size_t bytes) {
   return {this, std::move(shard), 0, aligned};
 }
 
-SpillRange SpillSession::write_host(std::string_view, const std::byte* data, std::size_t bytes) {
-  if (bytes == 0) return {};
-  if (!data) throw std::invalid_argument("SpillSession::write_host: null data");
-  Reservation res = reserve_span(bytes);
-  res.shard->writer.write_at(res.offset, data, bytes);
+SpillRange SpillSession::finish_range(const Reservation& res, std::size_t bytes) noexcept {
   res.shard->writer.flush_range(res.offset, res.aligned_bytes);
   if (!res.shard->writer.is_direct()) res.shard->mapped->advise_dontneed(res.offset, res.aligned_bytes);
   written_bytes_.fetch_add(bytes, std::memory_order_release);
   return {res.shard->mapped, res.offset, bytes};
 }
 
-SpillRange SpillSession::write_device(std::string_view, const void* dev_ptr, std::size_t bytes,
+SpillRange SpillSession::write_host(const std::byte* data, std::size_t bytes) {
+  if (bytes == 0) return {};
+  if (!data) throw std::invalid_argument("SpillSession::write_host: null data");
+  Reservation res = reserve_span(bytes);
+  res.shard->writer.write_at(res.offset, data, bytes);
+  return finish_range(res, bytes);
+}
+
+SpillRange SpillSession::write_device(const void* dev_ptr, std::size_t bytes,
                                       cudaStream_t stream, PinnedUploader& bounce) {
   if (bytes == 0) return {};
   if (!dev_ptr) throw std::invalid_argument("SpillSession::write_device: null dev_ptr");
@@ -164,10 +173,7 @@ SpillRange SpillSession::write_device(std::string_view, const void* dev_ptr, std
         s->cursor += round_up(chunk_bytes, SpillSession::k_align_bytes);
       },
       &sink);
-  res.shard->writer.flush_range(res.offset, res.aligned_bytes);
-  if (!res.shard->writer.is_direct()) res.shard->mapped->advise_dontneed(res.offset, res.aligned_bytes);
-  written_bytes_.fetch_add(bytes, std::memory_order_release);
-  return {res.shard->mapped, res.offset, bytes};
+  return finish_range(res, bytes);
 }
 
 void SpillSession::unlink_all() noexcept {

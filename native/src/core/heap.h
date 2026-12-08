@@ -10,7 +10,6 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
-#include <string_view>
 #include <vector>
 
 namespace h3 {
@@ -37,16 +36,14 @@ class Heap {
   void* alloc(std::size_t bytes, std::size_t align = 256);
   void* reserve_slice(std::size_t bytes, std::size_t align = 256);
   void* alloc_unmapped(std::size_t bytes, std::size_t align = 256, std::shared_ptr<const os::MappedFile> file = {},
-                       std::size_t file_offset = 0);
+                       std::size_t file_offset = 0, bool defer_host_commit = false);
   void set_spill_dir(std::filesystem::path dir) noexcept { spill_dir_ = std::move(dir); }
-  const std::filesystem::path& spill_dir() const noexcept { return spill_dir_; }
   void set_spill_session(std::shared_ptr<SpillSession> session) noexcept { spill_session_ = std::move(session); }
   std::shared_ptr<SpillSession> spill_session() const noexcept { return spill_session_; }
   SpillSession& ensure_spill_session(std::size_t min_free_bytes = 0);
   void borrow_range(std::size_t offset, std::size_t bytes, std::shared_ptr<const os::MappedFile> file,
                     std::size_t file_offset);
-  void spill_device_range(std::size_t offset, std::size_t bytes, const void* src_dev, std::string_view tag,
-                          cudaStream_t stream);
+  void spill_device_range(std::size_t offset, std::size_t bytes, const void* src_dev, cudaStream_t stream);
   std::vector<Copy> host_copies(std::size_t offset, std::size_t bytes) const;
   std::size_t borrowed_bytes() const noexcept;
   PinnedUploader* stream_uploader() const noexcept { return uploader_.get(); }
@@ -69,7 +66,7 @@ class Heap {
   std::size_t granularity_bytes() const noexcept { return granularity_; }
   std::uintptr_t base_address() const noexcept { return base_; }
   int device() const noexcept { return device_; }
-  std::byte* host_mut_at(std::size_t offset);
+  std::byte* host_mut_at(std::size_t offset, std::size_t commit_bytes = 0);
   bool is_parked() const noexcept { return is_parked_; }
   bool has_host() const noexcept { return host_ != nullptr; }
   bool host_is_pinned() const noexcept { return host_ && host_->is_pinned(); }
