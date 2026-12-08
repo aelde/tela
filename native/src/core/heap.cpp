@@ -12,7 +12,9 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/log.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/pinned_uploader.h"
 
 namespace h3 {
@@ -105,7 +107,8 @@ CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size,
 Heap::~Heap() noexcept { release(); }
 
 Heap::Heap(Heap&& other) noexcept
-    : spill_session_(std::move(other.spill_session_)),
+    : spill_dir_(std::move(other.spill_dir_)),
+      spill_session_(std::move(other.spill_session_)),
       borrowed_(std::move(other.borrowed_)),
       uploader_(std::move(other.uploader_)),
       base_(std::exchange(other.base_, 0)),
@@ -130,6 +133,7 @@ Heap::Heap(Heap&& other) noexcept
 Heap& Heap::operator=(Heap&& other) noexcept {
   if (this != &other) {
     release();
+    spill_dir_ = std::move(other.spill_dir_);
     spill_session_ = std::move(other.spill_session_);
     borrowed_ = std::move(other.borrowed_);
     uploader_ = std::move(other.uploader_);
@@ -162,6 +166,7 @@ void Heap::clear_allocations() noexcept {
   host_valid_from_ = k_no_tail;
   uploader_.reset();
   borrowed_.clear();
+  spill_session_.reset();
   host_.reset();
   host_reserved_ = 0;
   unpin_shadow();
@@ -261,7 +266,7 @@ void Heap::ensure_reserved() {
   }
   std::size_t free = 0, total = 0;
   CUDA_CHECK(cudaMemGetInfo(&free, &total));
-  reserve(total + os::host_mem_info().total_bytes);
+  reserve(std::max<std::size_t>(total + os::host_mem_info().total_bytes, std::size_t(128) << 30));
 }
 
 void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
@@ -439,14 +444,15 @@ void* Heap::alloc_unmapped(std::size_t bytes, std::size_t align, std::shared_ptr
     reserve_one(borrowed_);
     if (!uploader_) first_uploader = std::make_unique<PinnedUploader>("heap_borrowed");
   }
-  const std::size_t pin_from = (file || host_defer_pin_) ? k_no_tail : (starting_tail ? mapped_ : tail_start_);
-  ensure_host(end, pin_from, cur_used, file ? pad : end - cur_used);
+  const bool defer_commit = (file != nullptr) || os::prefers_nvme_spill();
+  const std::size_t pin_from = (defer_commit || host_defer_pin_) ? k_no_tail : (starting_tail ? mapped_ : tail_start_);
+  ensure_host(end, pin_from, cur_used, defer_commit ? (file ? pad : std::size_t(0)) : (end - cur_used));
 
   if (file) {
     if (first_uploader) uploader_ = std::move(first_uploader);
     unpin_shadow();
     host_->decommit(offset, bytes);
-    borrowed_.push_back({offset, bytes, std::move(file), file_offset});
+    insert_borrowed(offset, bytes, std::move(file), file_offset);
   }
   if (starting_tail) {
     tail_start_ = mapped_;
@@ -490,15 +496,20 @@ void Heap::reset() {
   clear_allocations();
 }
 
-void Heap::borrow_range(std::size_t offset, std::size_t bytes, std::shared_ptr<const os::MappedFile> file,
-                        std::size_t file_offset) {
-  if (bytes == 0) throw std::invalid_argument("Heap::borrow_range: bytes must be nonzero");
-  if (!file) throw std::invalid_argument("Heap::borrow_range: null file");
-  const std::size_t limit = used_ > 0 ? used_ : host_reserved_;
-  if (offset > limit || bytes > limit - offset)
-    throw std::out_of_range("Heap::borrow_range: range exceeds heap");
-  if (file_offset > file->size() || bytes > file->size() - file_offset)
-    throw std::out_of_range("Heap::borrow_range: file range past EOF");
+SpillSession& Heap::ensure_spill_session(std::size_t min_free_bytes) {
+  if (!spill_session_) {
+    const std::filesystem::path dir = spill_dir_.empty() ? parse::default_spill_dir() : spill_dir_;
+    spill_session_ = std::make_shared<SpillSession>(dir, min_free_bytes);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_acq_rel)) {
+      log("[tela:perf]", "event=weight_spill reason=tight_host_ram impact=nvme_stream");
+    }
+  }
+  return *spill_session_;
+}
+
+void Heap::insert_borrowed(std::size_t offset, std::size_t bytes, std::shared_ptr<const os::MappedFile> file,
+                           std::size_t file_offset) {
   const auto it = std::lower_bound(borrowed_.begin(), borrowed_.end(), offset,
                                    [](const Borrowed& span, std::size_t off) { return span.offset < off; });
   if (it != borrowed_.begin()) {
@@ -508,12 +519,51 @@ void Heap::borrow_range(std::size_t offset, std::size_t bytes, std::shared_ptr<c
   }
   if (it != borrowed_.end() && offset + bytes > it->offset)
     throw std::logic_error("Heap::borrow_range: overlapping borrowed span");
+
   const std::ptrdiff_t pos = it - borrowed_.begin();
+  if (pos > 0) {
+    Borrowed& prev = borrowed_[static_cast<std::size_t>(pos - 1)];
+    if (prev.file.get() == file.get() && prev.offset + prev.bytes == offset &&
+        prev.file_offset + prev.bytes == file_offset) {
+      prev.bytes += bytes;
+      if (static_cast<std::size_t>(pos) < borrowed_.size()) {
+        const Borrowed& next = borrowed_[static_cast<std::size_t>(pos)];
+        if (next.file.get() == prev.file.get() && prev.offset + prev.bytes == next.offset &&
+            prev.file_offset + prev.bytes == next.file_offset) {
+          prev.bytes += next.bytes;
+          borrowed_.erase(borrowed_.begin() + pos);
+        }
+      }
+      return;
+    }
+  }
+  if (static_cast<std::size_t>(pos) < borrowed_.size()) {
+    Borrowed& next = borrowed_[static_cast<std::size_t>(pos)];
+    if (next.file.get() == file.get() && offset + bytes == next.offset &&
+        file_offset + bytes == next.file_offset) {
+      next.offset = offset;
+      next.file_offset = file_offset;
+      next.bytes += bytes;
+      return;
+    }
+  }
+  borrowed_.reserve(borrowed_.size() + 1);
+  borrowed_.insert(borrowed_.begin() + pos, {offset, bytes, std::move(file), file_offset});
+}
+
+void Heap::borrow_range(std::size_t offset, std::size_t bytes, std::shared_ptr<const os::MappedFile> file,
+                        std::size_t file_offset) {
+  if (bytes == 0) throw std::invalid_argument("Heap::borrow_range: bytes must be nonzero");
+  if (!file) throw std::invalid_argument("Heap::borrow_range: null file");
+  const std::size_t limit = used_ > 0 ? used_ : host_reserved_;
+  if (offset > limit || bytes > limit - offset)
+    throw std::out_of_range("Heap::borrow_range: range exceeds heap");
+  if (file_offset > file->size() || bytes > file->size() - file_offset)
+    throw std::out_of_range("Heap::borrow_range: file range past EOF");
   std::unique_ptr<PinnedUploader> first_uploader;
   if (!uploader_) first_uploader = std::make_unique<PinnedUploader>("heap_borrow", PinnedUploader::k_default_slot_bytes);
-  borrowed_.reserve(borrowed_.size() + 1);
+  insert_borrowed(offset, bytes, std::move(file), file_offset);
   if (first_uploader) uploader_ = std::move(first_uploader);
-  borrowed_.insert(borrowed_.begin() + pos, {offset, bytes, std::move(file), file_offset});
   unpin_shadow();
   if (host_) host_->decommit(offset, bytes);
 }
@@ -524,16 +574,26 @@ void Heap::spill_device_range(std::size_t offset, std::size_t bytes, const void*
   if (!src_dev) throw std::invalid_argument("Heap::spill_device_range: null device pointer");
   if (offset > used_ || bytes > used_ - offset)
     throw std::out_of_range("Heap::spill_device_range: range exceeds heap");
-  if (!spill_session_) throw std::logic_error("Heap::spill_device_range: no SpillSession attached");
+  SpillSession& session = spill_session_ ? *spill_session_ : ensure_spill_session(bytes);
   ensure_host(used_, k_no_tail);
   if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("heap_spill", PinnedUploader::k_default_slot_bytes);
   const std::vector<Copy> spans = sources(offset, bytes);
   const auto* base_dev = static_cast<const std::byte*>(src_dev);
+  struct StagedSpan {
+    std::size_t abs_off;
+    SpillRange range;
+  };
+  std::vector<StagedSpan> staged;
+  staged.reserve(spans.size());
   for (const Copy& span : spans) {
     if (span.file || span.bytes == 0) continue;
-    SpillRange spilled = spill_session_->write_device(tag, base_dev + span.offset, span.bytes, stream, *uploader_);
-    borrow_range(offset + span.offset, span.bytes, std::move(spilled.file), spilled.file_offset);
+    SpillRange spilled = session.write_device(tag, base_dev + span.offset, span.bytes, stream, *uploader_);
+    staged.push_back({offset + span.offset, std::move(spilled)});
   }
+  for (StagedSpan& s : staged) {
+    insert_borrowed(s.abs_off, s.range.bytes, std::move(s.range.file), s.range.file_offset);
+  }
+  if (!staged.empty()) unpin_shadow();
   if (host_) host_->decommit(offset, bytes);
 }
 
@@ -599,15 +659,11 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
       if (host_ != nullptr && host_->is_pinned()) gpu::sync_setup(stream);
       ensure_host(used_, k_no_tail);
       const std::size_t snap_bytes = snap_end - target_mapped;
-      const std::vector<Copy> copies = sources(target_mapped, snap_bytes);
-      const bool use_spill = spill_session_ != nullptr && os::MappedFile::prefers_file_backed_tail(snap_bytes);
-      if (use_spill) {
-        for (const Copy& copy : copies) {
-          if (copy.file) continue;
-          const std::size_t abs_off = target_mapped + copy.offset;
-          spill_device_range(abs_off, copy.bytes, reinterpret_cast<const void*>(base_ + abs_off), "heap_park", stream);
-        }
+      if (os::prefers_nvme_spill(snap_bytes)) {
+        spill_device_range(target_mapped, snap_bytes, reinterpret_cast<const void*>(base_ + target_mapped),
+                           "heap_park", stream);
       } else {
+        const std::vector<Copy> copies = sources(target_mapped, snap_bytes);
         bool need_bounce = false;
         if (!host_->is_pinned()) {
           for (const Copy& copy : copies) {

@@ -816,16 +816,7 @@ struct Decoder::Impl {
     start_ev.wait_on(copy_stream);
     for (int l = 0; l < k_dec_layers; ++l) {
       layer_ready[l] = gpu::Event::create();
-      if (!spilled_layers.empty()) {
-        const SpillRange& r = spilled_layers[std::size_t(l)];
-        uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes,
-                        ByteSource{r.file->data() + r.file_offset, slot_bytes, r.file.get(), r.file_offset},
-                        copy_stream);
-      } else {
-        const std::byte* host_layers = pinned->data() + layers_base_off_bytes;
-        uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes,
-                        host_layers + std::size_t(l) * slot_bytes, slot_bytes, copy_stream);
-      }
+      upload_layer(pers.dev_layers + std::size_t(l) * slot_bytes, l, copy_stream);
       layer_ready[l].record(copy_stream);
     }
   }
@@ -914,6 +905,15 @@ struct Decoder::Impl {
     emit_chunk_temporal(c, st, ch, bb.canvas.data, part0_len, part1_len);
   }
 
+  void upload_layer(std::byte* dst_dev, int layer, cudaStream_t stream) const {
+    if (!spilled_layers.empty()) {
+      uploader.upload(dst_dev, spilled_layers[std::size_t(layer)].source(), stream);
+    } else {
+      uploader.upload(dst_dev, pinned->data() + layers_base_off_bytes + std::size_t(layer) * slot_bytes, slot_bytes,
+                      stream);
+    }
+  }
+
   Pieces make_layer_pieces(int passes) const {
     if (spilled_layers.empty()) {
       return Pieces::uniform(pinned->data() + layers_base_off_bytes, slot_bytes, k_dec_layers, passes);
@@ -922,14 +922,12 @@ struct Decoder::Impl {
     p.slot_bytes = slot_bytes;
     p.copies.reserve(std::size_t(passes) * std::size_t(k_dec_layers));
     for (int pass = 0; pass < passes; ++pass)
-      for (const SpillRange& r : spilled_layers)
-        p.copies.push_back({Copy{r.file->data() + r.file_offset, 0, slot_bytes, r.file.get()}});
+      for (const SpillRange& r : spilled_layers) p.copies.push_back({r.copy()});
     return p;
   }
 
   bool populate_host(const std::filesystem::path& checkpoint, DecodePrecision prec,
-                     const std::atomic<bool>* cancel, std::shared_ptr<SpillSession> spill,
-                     const std::filesystem::path& spill_dir) {
+                     const std::atomic<bool>* cancel, const std::filesystem::path& spill_dir) {
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_acquire); };
     if (cancelled()) return false;
     precision = prec;
@@ -937,13 +935,12 @@ struct Decoder::Impl {
     slot_bytes = layer_slot_bytes(is_int4);
     layers_base_off_bytes = round_up(static_bytes, std::size_t(256));
     const std::size_t layers_bytes = std::size_t(k_dec_layers) * slot_bytes;
-    const bool spill_layers = os::MappedFile::prefers_file_backed_tail(layers_bytes);
+    const bool spill_layers = os::prefers_nvme_spill(layers_bytes);
     const std::size_t total_bytes = spill_layers ? static_bytes : (layers_base_off_bytes + layers_bytes);
     pinned = Pinned::unpinned(total_bytes);
     std::vector<std::byte> layer_stage;
     if (spill_layers) {
-      spill_session = spill ? std::move(spill)
-                            : std::make_shared<SpillSession>(spill_dir.empty() ? parse::default_spill_dir() : spill_dir, layers_bytes);
+      spill_session = std::make_shared<SpillSession>(spill_dir.empty() ? parse::default_spill_dir() : spill_dir, layers_bytes);
       layer_stage.resize(slot_bytes);
       spilled_layers.reserve(k_dec_layers);
     }
@@ -1016,6 +1013,8 @@ struct Decoder::Impl {
         spilled_layers.push_back(spill_session->write_host("vae_dec_l" + std::to_string(l), layer_stage.data(), slot_bytes));
       }
     }
+    st.advise_dontneed();
+    os::trim_working_set(std::size_t(256) << 20);
     return !cancelled();
   }
 };
@@ -1023,12 +1022,11 @@ struct Decoder::Impl {
 Decoder::Decoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 std::unique_ptr<Decoder> Decoder::load(const std::filesystem::path& checkpoint, DecodePrecision precision, int threads,
-                                       const std::atomic<bool>* cancel, std::shared_ptr<SpillSession> spill,
-                                       const std::filesystem::path& spill_dir) {
+                                       const std::atomic<bool>* cancel, const std::filesystem::path& spill_dir) {
   if (cancel && precision == DecodePrecision::int4)
     throw std::invalid_argument("vae::Decoder::load: int4 conversion requires GPU");
   auto impl = std::make_unique<Impl>(threads > 0 ? threads : PinnedUploader::k_default_threads);
-  if (!impl->populate_host(checkpoint, precision, cancel, std::move(spill), spill_dir)) return nullptr;
+  if (!impl->populate_host(checkpoint, precision, cancel, spill_dir)) return nullptr;
   return std::unique_ptr<Decoder>(new Decoder(std::move(impl)));
 }
 
@@ -1059,6 +1057,11 @@ std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
   return round_up(static_weights_bytes(), std::size_t(256)) + std::size_t(k_dec_layers) * layer_slot_bytes(is_int4);
 }
 
+std::size_t Decoder::spilled_host_bytes(DecodePrecision precision) noexcept {
+  const bool is_int4 = (precision == DecodePrecision::int4);
+  return round_up(static_weights_bytes(), std::size_t(256)) + layer_slot_bytes(is_int4);
+}
+
 std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget) {
   const bool is_int4 = (precision == DecodePrecision::int4);
   return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(is_int4), precision, usable_decode_budget(vram_budget), false)
@@ -1086,17 +1089,8 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
 
   impl_->uploader.upload(pers.dev_static, impl_->pinned->data(), impl_->static_bytes, stream);
   if (resident) {
-    if (!impl_->spilled_layers.empty()) {
-      for (int l = 0; l < k_dec_layers; ++l) {
-        const SpillRange& r = impl_->spilled_layers[std::size_t(l)];
-        impl_->uploader.upload(pers.dev_layers + std::size_t(l) * impl_->slot_bytes,
-                               ByteSource{r.file->data() + r.file_offset, impl_->slot_bytes, r.file.get(), r.file_offset},
-                               stream);
-      }
-    } else {
-      impl_->uploader.upload(pers.dev_layers, impl_->pinned->data() + impl_->layers_base_off_bytes,
-                             std::size_t(k_dec_layers) * impl_->slot_bytes, stream);
-    }
+    for (int l = 0; l < k_dec_layers; ++l)
+      impl_->upload_layer(pers.dev_layers + std::size_t(l) * impl_->slot_bytes, l, stream);
   }
   const std::size_t z_bytes = std::size_t(k_latent_channels) * t * h * w * sizeof(float);
   impl_->uploader.upload(pers.dev_z, post_quant_z, z_bytes, stream);

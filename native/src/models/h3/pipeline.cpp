@@ -3,7 +3,6 @@
 #include "core/check.h"
 #include "core/log.h"
 #include "core/os.h"
-#include "core/spill_file.h"
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/ring.h"
@@ -110,7 +109,8 @@ bool same_codecs(const model::Options& a, const model::Options& b) {
   return a.text_encoder == b.text_encoder && a.video_vae == b.video_vae && a.video_vae_decode == b.video_vae_decode &&
          a.image_vae == b.image_vae && a.audio_vae == b.audio_vae && a.tokenizer == b.tokenizer &&
          a.is_vae_encode_int8 == b.is_vae_encode_int8 && a.vae_decode_precision == b.vae_decode_precision &&
-         a.text_precision == b.text_precision && a.vram_budget_bytes == b.vram_budget_bytes;
+         a.text_precision == b.text_precision && a.vram_budget_bytes == b.vram_budget_bytes &&
+         a.ram_budget_bytes == b.ram_budget_bytes && a.spill_dir == b.spill_dir;
 }
 
 plan::Settings effective_attention(const model::Options& options) {
@@ -625,7 +625,6 @@ class H3Pipeline final : public engine::Pipeline {
         if (is_recodecs) codecs_.reset();
       }
       options_ = next;
-      if (next.has_explicit_ram_budget) os::set_host_ram_budget_bytes(next.ram_budget_bytes);
       model_.vram_budget = next.vram_budget_bytes;
       if (is_reload) {
         load_weights(stream, fn, ctx);
@@ -668,7 +667,6 @@ class H3Pipeline final : public engine::Pipeline {
         write_banner(since_ms(start) / 1000.0);
     } catch (...) {
       options_ = before;
-      if (next.has_explicit_ram_budget) os::set_host_ram_budget_bytes(before.ram_budget_bytes);
       model_.vram_budget = before.vram_budget_bytes;
       model_.profile = prev_profile;
       gpu_name_ = prev_gpu;
@@ -920,11 +918,7 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   engine::Codecs& ensure_codecs() {
-    if (!codecs_) {
-      auto cp = model::make_codec_paths(options_);
-      cp.spill_session = spill_session_;
-      codecs_ = std::make_unique<engine::Codecs>(cp);
-    }
+    if (!codecs_) codecs_ = std::make_unique<engine::Codecs>(model::make_codec_paths(options_));
     return *codecs_;
   }
 
@@ -996,14 +990,8 @@ class H3Pipeline final : public engine::Pipeline {
     }
     if (stream) gpu::sync_setup(stream);
     clear_model_state(false);
-    if (os::MappedFile::prefers_file_backed_tail() || options_.has_explicit_spill_dir) {
-      if (!spill_session_) {
-        const fs::path sdir = options_.spill_dir.empty() ? parse::default_spill_dir() : options_.spill_dir;
-        spill_session_ = std::make_shared<SpillSession>(sdir);
-      }
-      model_.heap.set_spill_session(spill_session_);
-      model_.branch_heap.set_spill_session(spill_session_);
-    }
+    model_.heap.set_spill_dir(options_.spill_dir);
+    model_.branch_heap.set_spill_dir(options_.spill_dir);
     if (!codecs_) start_text_prefault();
     model::load(model_, options_.checkpoint, stack, stream, w4a4_opts);
     if (!loras_with(eff, lora::Apply::branch).empty()) model::attach_branches(model_, stack, stream);
@@ -1529,7 +1517,6 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   model::Options options_;
-  std::shared_ptr<SpillSession> spill_session_;
   model::Model model_;
   std::unique_ptr<engine::Codecs> codecs_;
   engine::Cache cache_;
@@ -1655,7 +1642,8 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
                          const std::vector<lora::File>& next_eff) {
   return !is_ready || next.checkpoint != cur.checkpoint || next.device != cur.device ||
          next.dwd_adapter != cur.dwd_adapter || resolve_adapter_overlay(next) != resolve_adapter_overlay(cur) ||
-         next.vram_budget_bytes != cur.vram_budget_bytes || next.act_scales != cur.act_scales ||
+         next.vram_budget_bytes != cur.vram_budget_bytes || next.ram_budget_bytes != cur.ram_budget_bytes ||
+         next.spill_dir != cur.spill_dir || next.act_scales != cur.act_scales ||
          next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
          next_precision.weights != cur_precision.weights ||
          !same_loras(loras_with(next_eff, lora::Apply::fold), loras_with(cur_eff, lora::Apply::fold));

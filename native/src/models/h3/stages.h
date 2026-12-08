@@ -238,7 +238,6 @@ struct CodecPaths {
   std::optional<std::size_t> vram_budget;
   std::optional<bool> is_preload_codecs;
   std::filesystem::path spill_dir;
-  std::shared_ptr<SpillSession> spill_session;
 };
 
 enum class Stage : std::uint8_t { video_dec, image_dec, audio_dec };

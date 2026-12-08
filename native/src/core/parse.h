@@ -117,7 +117,7 @@ inline OptionPair split_pair(std::string_view raw, bool lower_key = false) {
           eq != std::string_view::npos};
 }
 
-inline std::size_t vram_budget_bytes(std::string_view key, std::string_view value) {
+inline std::size_t budget_bytes(std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(value);
   if (low == "auto" || low == "0" || low == "off" || low == "none") return 0;
   std::size_t unit = 0;
@@ -322,6 +322,11 @@ inline std::filesystem::path default_spill_dir() {
 }
 
 inline std::size_t default_vram_budget_bytes() { return byte_env("TELA_VRAM_BUDGET"); }
+
+inline std::size_t default_ram_budget_bytes() {
+  if (const std::size_t b = byte_env("TELA_RAM_BUDGET"); b > 0) return b;
+  return os::host_ram_budget_bytes();
+}
 
 inline bool default_preload_codecs() { return bool_env("TELA_PRELOAD_CODECS").value_or(false); }
 

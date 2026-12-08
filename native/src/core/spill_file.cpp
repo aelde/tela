@@ -4,10 +4,10 @@
 #include "core/pinned_uploader.h"
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -16,70 +16,20 @@ namespace {
 
 namespace fs = std::filesystem;
 
-std::atomic<std::uint64_t> g_session_nonce{0};
+std::atomic<std::uint64_t> g_session_seq{0};
 
-std::string sanitize_tag(std::string_view tag) {
-  std::string out;
-  out.reserve(std::min<std::size_t>(tag.size(), 48));
-  for (char c : tag) {
-    if (out.size() >= 48) break;
-    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-    out.push_back(ok ? c : '_');
-  }
-  return out.empty() ? std::string("spill") : out;
+std::size_t checked_align_up(std::size_t bytes) {
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max() - (SpillSession::k_align_bytes - 1);
+  if (bytes > k_max) throw std::overflow_error("SpillSession: byte size overflow");
+  return round_up(bytes, SpillSession::k_align_bytes);
 }
 
-struct WriteFileGuard {
-  fs::path path;
-  std::FILE* fp = nullptr;
-  bool keep = false;
-
-  WriteFileGuard(fs::path p, std::FILE* f) noexcept : path(std::move(p)), fp(f) {}
-  ~WriteFileGuard() noexcept {
-    if (fp) std::fclose(fp);
-    if (!keep && !path.empty()) {
-      std::error_code ec;
-      fs::remove(path, ec);
-    }
+std::size_t next_shard_capacity(std::size_t shard_index, std::size_t aligned_need) {
+  std::size_t cap = SpillSession::k_min_shard_bytes;
+  for (std::size_t i = 0; i < shard_index && cap < SpillSession::k_max_shard_bytes; ++i) {
+    cap = std::min(cap * 4, SpillSession::k_max_shard_bytes);
   }
-  WriteFileGuard(const WriteFileGuard&) = delete;
-  WriteFileGuard& operator=(const WriteFileGuard&) = delete;
-};
-
-struct HostBufGuard {
-  std::byte* ptr = nullptr;
-  std::size_t bytes = 0;
-
-  explicit HostBufGuard(std::size_t n) : ptr(static_cast<std::byte*>(os::alloc_host(n))), bytes(n) {}
-  ~HostBufGuard() noexcept {
-    if (ptr) os::free_host(ptr, bytes);
-  }
-  HostBufGuard(const HostBufGuard&) = delete;
-  HostBufGuard& operator=(const HostBufGuard&) = delete;
-};
-
-void write_exact(std::FILE* fp, const void* buf, std::size_t len, const fs::path& path) {
-  const auto* p = static_cast<const std::byte*>(buf);
-  while (len > 0) {
-    const std::size_t chunk = std::min(len, SpillSession::k_chunk_bytes);
-    if (std::fwrite(p, 1, chunk, fp) != chunk)
-      throw std::runtime_error("SpillSession: write failed for " + path.string());
-    p += chunk;
-    len -= chunk;
-  }
-}
-
-void write_pad_and_close(WriteFileGuard& guard, std::size_t logical_bytes) {
-  const std::size_t padded = round_up(logical_bytes, SpillSession::k_align_bytes);
-  if (padded > logical_bytes) {
-    static constexpr std::array<std::byte, SpillSession::k_align_bytes> k_zero{};
-    write_exact(guard.fp, k_zero.data(), padded - logical_bytes, guard.path);
-  }
-  if (std::fflush(guard.fp) != 0) throw std::runtime_error("SpillSession: fflush failed for " + guard.path.string());
-  os::drop_file_cache(guard.fp);
-  std::FILE* fp = guard.fp;
-  guard.fp = nullptr;
-  if (std::fclose(fp) != 0) throw std::runtime_error("SpillSession: fclose failed for " + guard.path.string());
+  return std::max(cap, aligned_need);
 }
 
 }
@@ -88,25 +38,43 @@ SpillSession::SpillSession(const fs::path& spill_root, std::size_t min_free_byte
   if (spill_root.empty()) throw std::invalid_argument("SpillSession: empty spill_root");
   std::error_code ec;
   fs::create_directories(spill_root, ec);
-  if (ec) throw std::runtime_error("SpillSession: cannot create " + spill_root.string() + ": " + ec.message());
+  if (ec) {
+    throw std::runtime_error("SpillSession: cannot create " + spill_root.string() + ": " + ec.message() +
+                             "; pass --spill-dir <dir>");
+  }
   sweep_stale(spill_root);
   if (min_free_bytes > 0) {
     const fs::space_info sp = fs::space(spill_root, ec);
     if (ec || sp.available < min_free_bytes) {
-      throw std::runtime_error("SpillSession: insufficient free space in " + spill_root.string());
+      const double req_mib = double(min_free_bytes) / double(std::size_t(1) << 20);
+      const double avail_mib = ec ? 0.0 : (double(sp.available) / double(std::size_t(1) << 20));
+      throw std::runtime_error("SpillSession: insufficient free space in " + spill_root.string() + " (need " +
+                               std::to_string(std::size_t(req_mib)) + " MiB, available " +
+                               std::to_string(std::size_t(avail_mib)) + " MiB); pass --spill-dir <dir>");
     }
   }
-  const std::uint64_t nonce =
-      g_session_nonce.fetch_add(1, std::memory_order_relaxed) ^
-      static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-  dir_ = spill_root / ("run_" + std::to_string(os::process_id()) + "_" + std::to_string(nonce));
-  fs::create_directories(dir_, ec);
-  if (ec) throw std::runtime_error("SpillSession: cannot create session dir " + dir_.string() + ": " + ec.message());
+  const std::string pid_str = std::to_string(os::process_id());
+  bool created = false;
+  for (int attempt = 0; attempt < 32; ++attempt) {
+    const std::uint64_t seq = g_session_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::uint64_t ns = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const fs::path cand = spill_root / ("run_" + pid_str + "_" + std::to_string(seq) + "_" + std::to_string(ns));
+    ec.clear();
+    if (fs::create_directory(cand, ec) && !ec) {
+      dir_ = cand;
+      created = true;
+      break;
+    }
+  }
+  if (!created) {
+    throw std::runtime_error("SpillSession: cannot create unique session dir in " + spill_root.string() +
+                             "; pass --spill-dir <dir>");
+  }
   const fs::path probe = dir_ / ".writable";
   std::FILE* fp = os::open_file_write(probe);
   if (!fp) {
     fs::remove_all(dir_, ec);
-    throw std::runtime_error("SpillSession: directory not writable: " + dir_.string());
+    throw std::runtime_error("SpillSession: directory not writable: " + dir_.string() + "; pass --spill-dir <dir>");
   }
   std::fclose(fp);
   fs::remove(probe, ec);
@@ -120,92 +88,127 @@ SpillSession::~SpillSession() noexcept {
   }
 }
 
-fs::path SpillSession::next_file_path(std::string_view tag) {
-  const std::uint64_t id = seq_.fetch_add(1, std::memory_order_relaxed);
-  return dir_ / (std::to_string(id) + "_" + sanitize_tag(tag) + ".spill");
+SpillSession::Reservation::~Reservation() noexcept {
+  if (owner) owner->finish_write();
 }
 
-SpillRange SpillSession::finalize_file(const fs::path& path, std::size_t logical_bytes) {
-  auto mf = std::make_shared<os::MappedFile>(path);
-  mf->advise_dontneed();
+void SpillSession::finish_write() noexcept {
+  bool notify = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (closed_) {
-      mf.reset();
-      std::error_code ec;
-      fs::remove(path, ec);
-      throw std::runtime_error("SpillSession: session already closed");
-    }
-    files_.push_back(path);
+    if (active_writes_ > 0 && --active_writes_ == 0) notify = true;
   }
-  bytes_written_.fetch_add(logical_bytes, std::memory_order_release);
-  return {std::move(mf), 0, logical_bytes};
+  if (notify) cv_.notify_all();
 }
 
-SpillRange SpillSession::write_host(std::string_view tag, const std::byte* data, std::size_t bytes) {
+SpillSession::Reservation SpillSession::reserve_span(std::size_t bytes) {
+  const std::size_t aligned = checked_align_up(bytes);
+  std::lock_guard<std::mutex> lock(mu_);
+  if (closed_) throw std::runtime_error("SpillSession: session already closed");
+  if (!shards_.empty()) {
+    const std::shared_ptr<Shard>& cur = shards_.back();
+    if (aligned <= cur->capacity - cur->cursor) {
+      const std::size_t off = cur->cursor;
+      cur->cursor += aligned;
+      ++active_writes_;
+      return {this, cur, off, aligned};
+    }
+  }
+  const std::size_t idx = shards_.size();
+  const std::size_t cap = next_shard_capacity(idx, aligned);
+  const fs::path path = dir_ / ("shard_" + std::to_string(shard_seq_++) + ".spill");
+  auto shard = std::make_shared<Shard>();
+  shard->path = path;
+  shard->capacity = cap;
+  try {
+    shard->writer = os::DirectWriter(path, cap);
+    shard->mapped = std::make_shared<os::MappedFile>(path);
+  } catch (...) {
+    shard->mapped.reset();
+    shard->writer.close();
+    std::error_code ec;
+    fs::remove(path, ec);
+    throw;
+  }
+  shard->cursor = aligned;
+  shards_.push_back(shard);
+  ++active_writes_;
+  return {this, std::move(shard), 0, aligned};
+}
+
+SpillRange SpillSession::write_host(std::string_view, const std::byte* data, std::size_t bytes) {
   if (bytes == 0) return {};
   if (!data) throw std::invalid_argument("SpillSession::write_host: null data");
-  const fs::path path = next_file_path(tag);
-  std::FILE* fp = os::open_file_write(path);
-  if (!fp) throw std::runtime_error("SpillSession: cannot open " + path.string());
-  WriteFileGuard guard(path, fp);
-  write_exact(guard.fp, data, bytes, path);
-  write_pad_and_close(guard, bytes);
-  SpillRange out = finalize_file(path, bytes);
-  guard.keep = true;
-  return out;
+  Reservation res = reserve_span(bytes);
+  res.shard->writer.write_at(res.offset, data, bytes);
+  res.shard->writer.flush_range(res.offset, res.aligned_bytes);
+  if (!res.shard->writer.is_direct()) res.shard->mapped->advise_dontneed(res.offset, res.aligned_bytes);
+  written_bytes_.fetch_add(bytes, std::memory_order_release);
+  return {res.shard->mapped, res.offset, bytes};
 }
 
-SpillRange SpillSession::write_device(std::string_view tag, const void* dev_ptr, std::size_t bytes,
+SpillRange SpillSession::write_device(std::string_view, const void* dev_ptr, std::size_t bytes,
                                       cudaStream_t stream, PinnedUploader& bounce) {
   if (bytes == 0) return {};
   if (!dev_ptr) throw std::invalid_argument("SpillSession::write_device: null dev_ptr");
-  const fs::path path = next_file_path(tag);
-  std::FILE* fp = os::open_file_write(path);
-  if (!fp) throw std::runtime_error("SpillSession: cannot open " + path.string());
-  WriteFileGuard guard(path, fp);
-  const std::size_t buf_bytes = std::min(bytes, k_chunk_bytes);
-  HostBufGuard host_buf(buf_bytes);
-  const auto* src = static_cast<const std::byte*>(dev_ptr);
-  for (std::size_t off = 0; off < bytes; off += buf_bytes) {
-    const std::size_t chunk = std::min(buf_bytes, bytes - off);
-    bounce.download(host_buf.ptr, src + off, chunk, stream);
-    write_exact(guard.fp, host_buf.ptr, chunk, path);
-  }
-  write_pad_and_close(guard, bytes);
-  SpillRange out = finalize_file(path, bytes);
-  guard.keep = true;
-  return out;
+  Reservation res = reserve_span(bytes);
+  struct SinkCtx {
+    os::DirectWriter* writer;
+    std::size_t cursor;
+  } sink{&res.shard->writer, res.offset};
+  bounce.download_chunks(
+      dev_ptr, bytes, stream,
+      [](void* raw, const std::byte* aligned_data, std::size_t chunk_bytes) {
+        auto* s = static_cast<SinkCtx*>(raw);
+        s->writer->write_at(s->cursor, aligned_data, chunk_bytes);
+        s->cursor += round_up(chunk_bytes, SpillSession::k_align_bytes);
+      },
+      &sink);
+  res.shard->writer.flush_range(res.offset, res.aligned_bytes);
+  if (!res.shard->writer.is_direct()) res.shard->mapped->advise_dontneed(res.offset, res.aligned_bytes);
+  written_bytes_.fetch_add(bytes, std::memory_order_release);
+  return {res.shard->mapped, res.offset, bytes};
 }
 
 void SpillSession::unlink_all() noexcept {
-  std::vector<fs::path> to_remove;
+  std::vector<std::shared_ptr<Shard>> to_remove;
   {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::mutex> lock(mu_);
     closed_ = true;
-    to_remove.swap(files_);
+    cv_.wait(lock, [this] { return active_writes_ == 0; });
+    to_remove.swap(shards_);
   }
   std::error_code ec;
-  for (const fs::path& p : to_remove) fs::remove(p, ec);
+  for (std::shared_ptr<Shard>& s : to_remove) {
+    const fs::path p = s->path;
+    s->mapped.reset();
+    s->writer.close();
+    s.reset();
+    fs::remove(p, ec);
+  }
 }
 
 void SpillSession::sweep_stale(const fs::path& spill_root) noexcept {
-  std::error_code ec;
-  if (spill_root.empty() || !fs::is_directory(spill_root, ec)) return;
-  for (const fs::directory_entry& entry : fs::directory_iterator(spill_root, ec)) {
-    if (ec) break;
-    std::error_code item_ec;
-    if (!entry.is_directory(item_ec)) continue;
-    const std::string name = entry.path().filename().string();
-    if (!name.starts_with("run_")) continue;
-    const std::size_t sep = name.find('_', 4);
-    if (sep == std::string::npos || sep == 4) continue;
-    std::uint64_t pid = 0;
-    const char* begin = name.data() + 4;
-    const char* end = name.data() + sep;
-    const auto [stop, err] = std::from_chars(begin, end, pid);
-    if (err != std::errc{} || stop != end) continue;
-    if (!os::is_process_alive(pid)) fs::remove_all(entry.path(), item_ec);
+  try {
+    std::error_code ec;
+    if (spill_root.empty() || !fs::is_directory(spill_root, ec)) return;
+    for (const fs::directory_entry& entry : fs::directory_iterator(spill_root, ec)) {
+      if (ec) break;
+      std::error_code item_ec;
+      if (!entry.is_directory(item_ec)) continue;
+      const auto u8 = entry.path().filename().u8string();
+      const std::string name(reinterpret_cast<const char*>(u8.data()), u8.size());
+      if (!name.starts_with("run_")) continue;
+      const std::size_t sep = name.find('_', 4);
+      if (sep == std::string::npos || sep == 4) continue;
+      std::uint64_t pid = 0;
+      const char* begin = name.data() + 4;
+      const char* end = name.data() + sep;
+      const auto [stop, err] = std::from_chars(begin, end, pid);
+      if (err != std::errc{} || stop != end) continue;
+      if (!os::is_process_alive(pid)) fs::remove_all(entry.path(), item_ec);
+    }
+  } catch (...) {
   }
 }
 

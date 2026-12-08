@@ -8,6 +8,7 @@
 namespace {
 
 using check::require;
+namespace vram = h3::vram;
 
 constexpr std::size_t MiB = std::size_t(1) << 20;
 constexpr std::size_t GiB = std::size_t(1) << 30;
@@ -138,6 +139,16 @@ void check_boundaries_and_tiebreak() {
   require(vram::fit_resident(0, blocks, extra) == 0, "fit_resident zero avail");
 }
 
+void check_sat_sub_and_budget_from_raw() {
+  require(vram::sat_sub(10, 3) == 7, "sat_sub normal");
+  require(vram::sat_sub(3, 10) == 0, "sat_sub underflow clamp");
+  require(vram::sat_sub(0, 0) == 0, "sat_sub zero");
+  require(vram::budget_from_raw(0) == 0, "budget_from_raw 0");
+  require(vram::budget_from_raw(64 * MiB) == 0, "budget_from_raw below min safety clamps to 0");
+  require(vram::budget_from_raw(3 * GiB) == 3 * GiB - 192 * MiB, "budget_from_raw 3 GiB");
+  require(vram::budget_from_raw(24 * GiB) == 24 * GiB - 512 * MiB, "budget_from_raw 24 GiB");
+}
+
 }
 
 int main() {
@@ -149,5 +160,6 @@ int main() {
     check_sub3gb_ref2va_and_720p();
     check_qwen3vl_and_vae_empty_blocks();
     check_boundaries_and_tiebreak();
+    check_sat_sub_and_budget_from_raw();
   });
 }

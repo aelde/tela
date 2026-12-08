@@ -640,8 +640,7 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
         const std::size_t lbytes = layer_weight_bytes(cfg, specs[idx], v.rank, v.group_size, !v.smooth.empty());
         void* out_mem = l.alloc(lbytes);
         const ByteSource code_src = src_owner->slice(v.weight.data(), v.weight.size());
-        const bool borrow_codes = l.block_stage && code_src.file != nullptr &&
-                                  os::MappedFile::prefers_file_backed_tail(l.total_logical_bytes);
+        const bool borrow_codes = l.block_stage && l.block_borrow && code_src.file != nullptr;
         std::byte* host_blk = (l.block_stage && !borrow_codes) ? model.heap.host_mut_at(model.weights.block_offset[i]) : nullptr;
         const std::uintptr_t stage_base = l.block_stage ? reinterpret_cast<std::uintptr_t>(l.block_stage) : 0;
         const linear::Weight out =

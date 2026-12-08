@@ -1072,7 +1072,7 @@ inline void parse_common_sampling(const JsonReader& r, RenderJob& job) {
   for (std::string& opt : extra) {
     std::string key = ascii_lower(std::string_view(opt).substr(0, opt.find('=')));
     std::replace(key.begin(), key.end(), '-', '_');
-    if (key == "reset" || key == "device" || key == "models")
+    if (key == "reset" || key == "device" || key == "models" || key == "spill_dir" || key == "ram_budget")
       throw BadRequest("'options' cannot set '" + key + "' per request", "options");
     job.options.push_back(std::move(opt));
   }

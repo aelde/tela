@@ -517,6 +517,9 @@ int main() {
         require(ohr.spill_dir == fs::path("/tmp/tela-spill-test"), "spill-dir parsed");
         require(parse({"ram-budget=auto"}, ohr).ram_budget_bytes == 0, "ram-budget=auto");
         expect_rejected("ram-budget=bogus", "ram-budget");
+        expect_rejected("ram-budget=-8gb", "ram-budget");
+        expect_rejected("ram-budget=0gb", "ram-budget");
+        expect_rejected("spill-dir=", "spill-dir");
         expect_rejected("window-frames=-1", "window-frames");
         expect_rejected("window-frames=abc", "window-frames");
         expect_rejected("window-overlap=-5", "window-overlap");
@@ -529,8 +532,17 @@ int main() {
                  {"unknown option 'unknown-opt'"});
       expect_cli(h3_bin,
                  {"render", "--ref", sheet_bmp.string(), "--ref", vid_a.string(), "--prompt", "hi",
+                  "--ram-budget", "16gb", "--spill-dir", "/tmp/tela-spill-cli",
+                  "-o", (scratch / "out.mp4").string(), "--unknown-opt", "1"},
+                 {"unknown option 'unknown-opt'"});
+      expect_cli(h3_bin,
+                 {"render", "--ref", sheet_bmp.string(), "--ref", vid_a.string(), "--prompt", "hi",
                   "--vram-budget", "bogus", "-o", (scratch / "out.mp4").string()},
                  {"vram-budget"});
+      expect_cli(h3_bin,
+                 {"render", "--ref", sheet_bmp.string(), "--ref", vid_a.string(), "--prompt", "hi",
+                  "--ram-budget", "-8gb", "-o", (scratch / "out.mp4").string()},
+                 {"ram-budget"});
       expect_cli(h3_bin,
                  {"render", "--ref", sheet_bmp.string(), "--ref", vid_a.string(), "--prompt", "hi",
                   "--window-rope", "bogus", "-o", (scratch / "out.mp4").string()},
@@ -736,17 +748,27 @@ int main() {
         require(h3::parse::default_cache_dir() == fs::path("/tmp/tela_cache_test"), "$TELA_CACHE overrides default");
 
         h3::os::set_env("TELA_VRAM_BUDGET", "12gb");
+        h3::os::set_env("TELA_RAM_BUDGET", "16gb");
+        h3::os::set_env("TELA_SPILL_DIR", "/tmp/tela_spill_env");
         h3::os::set_env("TELA_GPU_LIMIT", "60%");
         h3::os::set_env("TELA_PRELOAD_CODECS", "on");
         engine::Options env_tela = parse_eng({});
         engine::apply_env_defaults(env_tela);
-        require(env_tela.vram_budget_bytes == (std::size_t(12) << 30) && env_tela.gpu_limit == 60 && env_tela.is_preload_codecs,
-                "TELA_VRAM_BUDGET, TELA_GPU_LIMIT, and TELA_PRELOAD_CODECS propagate into Options");
+        require(env_tela.vram_budget_bytes == (std::size_t(12) << 30) &&
+                    env_tela.ram_budget_bytes == (std::size_t(16) << 30) &&
+                    env_tela.spill_dir == fs::path("/tmp/tela_spill_env") && env_tela.gpu_limit == 60 &&
+                    env_tela.is_preload_codecs,
+                "TELA_* env vars propagate into Options");
 
-        engine::Options cli_override = parse_eng({"vram-budget=auto", "gpu-limit=off", "preload-codecs=off"});
+        engine::Options cli_override =
+            parse_eng({"vram-budget=auto", "ram-budget=auto", "gpu-limit=off", "preload-codecs=off"});
         engine::apply_env_defaults(cli_override);
-        require(cli_override.vram_budget_bytes == 0 && cli_override.gpu_limit == 100 && !cli_override.is_preload_codecs,
-                "explicit --vram-budget auto, --gpu-limit off, and --preload-codecs off beat env vars");
+        require(cli_override.vram_budget_bytes == 0 && cli_override.ram_budget_bytes == 0 &&
+                    cli_override.has_explicit_ram_budget && cli_override.gpu_limit == 100 &&
+                    !cli_override.is_preload_codecs,
+                "explicit auto/off CLI options beat env vars");
+        h3::os::unset_env("TELA_RAM_BUDGET");
+        h3::os::unset_env("TELA_SPILL_DIR");
 
         h3::os::set_env("TELA_GPU_LIMIT", "5");
         const std::string bad_env_gl = check::error_of([] { (void)h3::parse::default_gpu_limit(); });

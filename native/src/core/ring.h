@@ -6,12 +6,15 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -197,7 +200,7 @@ class Ring {
   Ring(const Ring&) = delete;
   Ring& operator=(const Ring&) = delete;
   const std::byte* slot(int piece) const { return device_ + std::size_t(window_.slot_of(piece)) * pieces_.slot_bytes; }
-  void prefetch() { issue(); }
+  void prefetch();
   const std::byte* acquire(int piece);
   [[nodiscard]] Guard lease(int piece) { return Guard(this, piece, acquire(piece)); }
   [[nodiscard]] DualGuard lease_pair(int p0, int p1) {
@@ -216,8 +219,19 @@ class Ring {
   std::vector<gpu::Event> copied_, freed_;
   gpu::Stream copy_;
   std::exception_ptr issue_error_;
+  int dev_ = 0;
+  std::mutex mu_;
+  std::condition_variable cv_feeder_;
+  std::condition_variable cv_main_;
+  std::thread feeder_;
+  int feeder_issued_ = 0;
+  int feeder_released_ = 0;
+  bool feeder_active_ = false;
+  bool feeder_stop_ = false;
+  std::exception_ptr feeder_error_;
+  void upload_piece(int piece);
+  void feeder_loop() noexcept;
   void issue();
-
 };
 
 }

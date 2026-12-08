@@ -207,21 +207,97 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
   const gpu::Event start = gpu::Event::create();
   start.record(compute_);
   start.wait_on(copy_);
+  if (uploader_) {
+    CUDA_CHECK(cudaGetDevice(&dev_));
+    feeder_ = std::thread([this] { feeder_loop(); });
+  }
 }
 
-Ring::~Ring() noexcept = default;
+Ring::~Ring() noexcept {
+  if (feeder_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      feeder_stop_ = true;
+    }
+    cv_feeder_.notify_all();
+    feeder_.join();
+  }
+}
+
+void Ring::upload_piece(int piece) {
+  if (piece >= window_.slots) freed_[static_cast<std::size_t>(piece - window_.slots)].wait_on(copy_);
+  std::byte* dst = device_ + static_cast<std::size_t>(window_.slot_of(piece)) * pieces_.slot_bytes;
+  const auto& copies = pieces_.copies[static_cast<std::size_t>(piece)];
+  if (uploader_ && copies.size() > 1) {
+    std::vector<DevCopy> batch;
+    batch.reserve(copies.size());
+    for (const Copy& copy : copies) {
+      if (copy.file) {
+        const auto off = copy.file->offset_of(copy.host, copy.bytes);
+        if (!off) throw std::invalid_argument("Ring: source outside mapped file");
+        batch.push_back(DevCopy{dst + copy.offset, {copy.host, copy.bytes, copy.file, *off}});
+      } else {
+        batch.push_back(DevCopy{dst + copy.offset, {copy.host, copy.bytes, nullptr, 0}});
+      }
+    }
+    uploader_->upload_batch(batch, copy_);
+  } else {
+    for (const Copy& copy : copies) {
+      if (copy.file) uploader_->upload_streamed(dst + copy.offset, copy, copy_);
+      else CUDA_CHECK(cudaMemcpyAsync(dst + copy.offset, copy.host, copy.bytes, cudaMemcpyHostToDevice, copy_));
+    }
+  }
+  copied_[static_cast<std::size_t>(piece)].record(copy_);
+}
+
+void Ring::feeder_loop() noexcept {
+  try {
+    CUDA_CHECK(cudaSetDevice(dev_));
+    for (;;) {
+      int piece = -1;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_feeder_.wait(lock, [&] {
+          return feeder_stop_ ||
+                 (feeder_active_ && feeder_issued_ < window_.count && feeder_issued_ < feeder_released_ + window_.slots);
+        });
+        if (feeder_stop_ || feeder_issued_ >= window_.count) return;
+        piece = feeder_issued_;
+      }
+      upload_piece(piece);
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++feeder_issued_;
+      }
+      cv_main_.notify_all();
+    }
+  } catch (...) {
+    gpu::drain_teardown(copy_);
+    if (uploader_) uploader_->release_staging();
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      feeder_error_ = std::current_exception();
+    }
+    cv_main_.notify_all();
+  }
+}
+
+void Ring::prefetch() {
+  if (!uploader_) {
+    issue();
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    feeder_active_ = true;
+  }
+  cv_feeder_.notify_one();
+}
 
 void Ring::issue() try {
   if (issue_error_) std::rethrow_exception(issue_error_);
   while (window_.can_issue()) {
-    const int piece = window_.issued;
-    if (piece >= window_.slots) freed_[static_cast<std::size_t>(piece - window_.slots)].wait_on(copy_);
-    std::byte* dst = device_ + static_cast<std::size_t>(window_.slot_of(piece)) * pieces_.slot_bytes;
-    for (const Copy& copy : pieces_.copies[static_cast<std::size_t>(piece)]) {
-      if (copy.file) uploader_->upload_streamed(dst + copy.offset, copy, copy_);
-      else CUDA_CHECK(cudaMemcpyAsync(dst + copy.offset, copy.host, copy.bytes, cudaMemcpyHostToDevice, copy_));
-    }
-    copied_[static_cast<std::size_t>(piece)].record(copy_);
+    upload_piece(window_.issued);
     window_.next_issue();
   }
 } catch (...) {
@@ -234,8 +310,25 @@ void Ring::issue() try {
 
 const std::byte* Ring::acquire(int piece) {
   window_.check_acquire_range(piece);
-  issue();
-  window_.check_acquired(piece);
+  if (!uploader_) {
+    issue();
+    window_.check_acquired(piece);
+    copied_[static_cast<std::size_t>(piece)].wait_on(compute_);
+    return slot(piece);
+  }
+  if (piece >= window_.released + window_.slots) {
+    throw std::logic_error("Ring::acquire: piece " + std::to_string(piece) + " waits for piece " +
+                           std::to_string(piece - window_.slots) + " to be released");
+  }
+  {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (!feeder_active_) {
+      feeder_active_ = true;
+      cv_feeder_.notify_one();
+    }
+    cv_main_.wait(lock, [&] { return feeder_issued_ > piece || feeder_error_ != nullptr || feeder_stop_; });
+    if (feeder_error_) std::rethrow_exception(feeder_error_);
+  }
   copied_[static_cast<std::size_t>(piece)].wait_on(compute_);
   return slot(piece);
 }
@@ -244,7 +337,18 @@ void Ring::release(int piece) {
   window_.check_release(piece);
   freed_[static_cast<std::size_t>(piece)].record(compute_);
   ++window_.released;
-  issue();
+  if (!uploader_) {
+    issue();
+    return;
+  }
+  std::exception_ptr err;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    feeder_released_ = window_.released;
+    err = feeder_error_;
+  }
+  cv_feeder_.notify_one();
+  if (err) std::rethrow_exception(err);
 }
 
 void Ring::release_nothrow(int piece) noexcept {
@@ -254,7 +358,15 @@ void Ring::release_nothrow(int piece) noexcept {
     return;
   }
   ++window_.released;
-  try { issue(); } catch (...) { issue_error_ = std::current_exception(); }
+  if (!uploader_) {
+    try { issue(); } catch (...) { issue_error_ = std::current_exception(); }
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    feeder_released_ = window_.released;
+  }
+  cv_feeder_.notify_one();
 }
 
 }

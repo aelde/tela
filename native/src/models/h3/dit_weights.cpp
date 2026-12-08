@@ -73,8 +73,8 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
   const Format stored = check_linear(l, linear);
   const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
   const bool is_copy = !is_patched && stored == target;
-  if (l.block_host_direct && is_copy && (target == Format::bf16 || target == Format::int8) && l.checkpoint_owner &&
-      os::MappedFile::prefers_file_backed_tail(l.total_logical_bytes)) {
+  if (l.block_host_direct && l.block_borrow && is_copy && (target == Format::bf16 || target == Format::int8) &&
+      l.checkpoint_owner) {
     const ResolvedTensor res = resolve_tensor(l, strip_diffusion_prefix(linear.key) + ".weight", false);
     const TensorView& codes = res.file->at(res.name);
     if (res.file == l.checkpoint_owner.get() && !res.swap_row_halves) {
@@ -91,7 +91,7 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
         if (c_src.file && s_src.file && sc.dtype == Dtype::f32) {
           void* c_va = l.alloc(codes.bytes, 256, {l.checkpoint_owner, c_src.file}, c_src.offset_bytes);
           void* s_va = l.alloc(sc.bytes, 256, {l.checkpoint_owner, s_src.file}, s_src.offset_bytes);
-          return wrap_weight(c_va, static_cast<float*>(s_va), target, linear.rows, linear.cols);
+          return {.codes = c_va, .scale = static_cast<float*>(s_va), .rows = linear.rows, .cols = linear.cols};
         }
       }
     }
@@ -365,11 +365,6 @@ linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
   return {.codes = bytes, .scale = scales ? reinterpret_cast<float*>(bytes + codes) : nullptr, .rows = rows, .cols = cols};
 }
 
-linear::Weight wrap_weight(void* codes, float* scale, Format format, int rows, int cols) {
-  const std::size_t scales = linear::weight_bytes(format, rows, 0);
-  return {.codes = codes, .scale = scales ? scale : nullptr, .rows = rows, .cols = cols};
-}
-
 Format check_linear(const Load& l, const lora::Linear& linear) {
   const std::string rel = strip_diffusion_prefix(linear.key);
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight", false);
@@ -529,6 +524,16 @@ void download_stage_range(const Load& l, std::byte* host_dst, const std::byte* s
   if (l.uploader && bytes >= (std::size_t(4) << 20)) l.uploader->download(host_dst, stage_src, bytes, l.stream);
   else CUDA_CHECK(cudaMemcpyAsync(host_dst, stage_src, bytes, cudaMemcpyDeviceToHost, l.stream));
   gpu::sync_download(l.stream);
+}
+
+void save_stage_range(Model& model, const Load& l, std::size_t heap_off, const std::byte* stage_src,
+                      std::size_t bytes, std::string_view tag) {
+  if (bytes == 0) return;
+  if (l.block_spill) {
+    model.heap.spill_device_range(heap_off, bytes, stage_src, tag, l.stream);
+    return;
+  }
+  download_stage_range(l, model.heap.host_mut_at(heap_off), stage_src, bytes);
 }
 
 std::size_t load_arena_floor_bytes(const Model& model) {

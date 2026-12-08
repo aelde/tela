@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <string_view>
@@ -37,8 +38,11 @@ class Heap {
   void* reserve_slice(std::size_t bytes, std::size_t align = 256);
   void* alloc_unmapped(std::size_t bytes, std::size_t align = 256, std::shared_ptr<const os::MappedFile> file = {},
                        std::size_t file_offset = 0);
+  void set_spill_dir(std::filesystem::path dir) noexcept { spill_dir_ = std::move(dir); }
+  const std::filesystem::path& spill_dir() const noexcept { return spill_dir_; }
   void set_spill_session(std::shared_ptr<SpillSession> session) noexcept { spill_session_ = std::move(session); }
   std::shared_ptr<SpillSession> spill_session() const noexcept { return spill_session_; }
+  SpillSession& ensure_spill_session(std::size_t min_free_bytes = 0);
   void borrow_range(std::size_t offset, std::size_t bytes, std::shared_ptr<const os::MappedFile> file,
                     std::size_t file_offset);
   void spill_device_range(std::size_t offset, std::size_t bytes, const void* src_dev, std::string_view tag,
@@ -78,9 +82,12 @@ class Heap {
     std::shared_ptr<const os::MappedFile> file;
     std::size_t file_offset;
   };
+  std::filesystem::path spill_dir_;
   std::shared_ptr<SpillSession> spill_session_;
   std::vector<Borrowed> borrowed_;
   std::unique_ptr<PinnedUploader> uploader_;
+  void insert_borrowed(std::size_t offset, std::size_t bytes, std::shared_ptr<const os::MappedFile> file,
+                       std::size_t file_offset);
   std::vector<Copy> sources(std::size_t offset, std::size_t bytes) const;
   void ensure_reserved();
   void* bump_alloc(std::size_t bytes, std::size_t align, bool commit, const char* op);

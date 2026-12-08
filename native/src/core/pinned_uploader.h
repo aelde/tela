@@ -65,7 +65,10 @@ class PinnedUploader {
   }
   void upload_streamed(void* dst_dev, const Copy& copy, cudaStream_t stream);
   void upload_batch(std::span<const DevCopy> copies, cudaStream_t stream);
+  using DownloadChunkFn = void (*)(void* ctx, const std::byte* aligned_data, std::size_t bytes);
   void download(void* dst_host, const void* src_dev, std::size_t bytes, cudaStream_t stream);
+  void download_chunks(const void* src_dev, std::size_t bytes, cudaStream_t stream,
+                       DownloadChunkFn on_chunk, void* ctx);
   void read_host(void* dst_host, const ByteSource& src);
   void read_host_batch(std::span<const HostCopy> copies);
   void drain() noexcept;

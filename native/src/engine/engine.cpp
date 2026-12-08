@@ -99,6 +99,34 @@ void select_device(int device) {
   verify_device_select(cudaSetDevice(device), device, "cudaSetDevice", __FILE__, __LINE__);
 }
 
+struct RamBudgetGuard {
+  bool active = false;
+  bool had_explicit = false;
+  std::size_t prev_bytes = 0;
+
+  explicit RamBudgetGuard(const Options& opts, const Options* before = nullptr) noexcept {
+    if (opts.has_explicit_ram_budget) {
+      active = true;
+      had_explicit = before && before->has_explicit_ram_budget;
+      prev_bytes = before ? before->ram_budget_bytes : 0;
+      os::set_host_ram_budget_bytes(opts.ram_budget_bytes);
+    } else if (opts.has_reset) {
+      active = true;
+      had_explicit = before && before->has_explicit_ram_budget;
+      prev_bytes = before ? before->ram_budget_bytes : 0;
+      os::clear_host_ram_budget_bytes();
+    }
+  }
+  void commit() noexcept { active = false; }
+  ~RamBudgetGuard() noexcept {
+    if (!active) return;
+    if (had_explicit) os::set_host_ram_budget_bytes(prev_bytes);
+    else os::clear_host_ram_budget_bytes();
+  }
+  RamBudgetGuard(const RamBudgetGuard&) = delete;
+  RamBudgetGuard& operator=(const RamBudgetGuard&) = delete;
+};
+
 void recreate_stream_on_device(h3_engine& e, int to_device) {
   if (e.stream) {
     (void)cudaSetDevice(e.options.device);
@@ -219,6 +247,7 @@ h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* 
 
 void set(h3_engine& e, const char* const* options, int count) {
   Options next = parse_with_auto_preset(options, count, e.options, true);
+  RamBudgetGuard ram_guard(next, &e.options);
   try {
     const fs::path raw_ckpt = next.checkpoint;
     next.checkpoint = resolve_checkpoint(next, e.family);
@@ -255,6 +284,7 @@ void set(h3_engine& e, const char* const* options, int count) {
       throw;
     }
     commit_engine_state(e, target, nullptr, std::move(next), profile);
+    ram_guard.commit();
     return;
   }
 
@@ -287,6 +317,7 @@ void set(h3_engine& e, const char* const* options, int count) {
     throw;
   }
   commit_engine_state(e, target, std::move(next_pipe), std::move(next), profile);
+  ram_guard.commit();
 }
 
 void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
@@ -324,6 +355,7 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   if (!out_path || !*out_path)
     throw std::runtime_error("h3_quantize_checkpoint: out_path must not be empty");
   Options opts = parse_with_auto_preset(options, count, {}, false);
+  RamBudgetGuard ram_guard(opts);
   opts.checkpoint = resolve_checkpoint(opts, nullptr);
   check_file(opts.checkpoint, "checkpoint");
 

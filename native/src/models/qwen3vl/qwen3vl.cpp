@@ -87,7 +87,7 @@ struct Encoder {
                                    "; use --quant text=w4a8, --quant text=int8, or --quant text=int4");
         }
       }
-      host = load_nvfp4(*file, cfg, opts.precision, load_vis, opts.allow_pin, opts.spill_session, opts.spill_dir);
+      host = load_nvfp4(*file, cfg, opts.precision, load_vis, opts.allow_pin, opts.spill_dir);
     } else if (ckpt_is_nvfp4) {
       throw std::runtime_error(checkpoint.string() +
                                ": checkpoint is NVFP4; pass --quant text=nvfp4 or --quant text=nvfp4a8");
@@ -101,7 +101,7 @@ struct Encoder {
                (ckpt_is_bf16 && opts.precision == WeightPrecision::int8)) {
       host = load_bf16(*file, cfg, load_vis, opts.allow_pin);
     } else if (opts.precision == WeightPrecision::int4) {
-      host = load_w4(*file, cfg, checkpoint, load_vis, opts.spill_session, opts.spill_dir);
+      host = load_w4(*file, cfg, checkpoint, load_vis, opts.spill_dir);
     } else {
       host = load(*file, cfg, load_vis, opts.allow_pin);
     }
@@ -1232,6 +1232,7 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
                       plan.max_vision_patches, stream);
   } else {
     if (!e.uploader) e.uploader = std::make_unique<PinnedUploader>("text_layer_unpinned");
+    PinnedUploader::DrainGuard v_drain(*e.uploader);
     Pieces v_only{{e.host.pieces.copies.begin(), e.host.pieces.copies.begin() + e.host.vision_piece_count},
                   e.host.pieces.slot_bytes};
     Ring v_ring(v_only, plan.ring_slots, at(Layout::ring), stream, e.uploader.get());

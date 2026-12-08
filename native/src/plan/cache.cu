@@ -18,6 +18,7 @@ namespace h3::plan {
 namespace {
 
 constexpr double k_max_host_pin_fraction = 0.35;
+constexpr double k_tight_host_pin_fraction = 0.25;
 
 std::size_t raw_kv_bytes(int reusable_rows, int heads, int head_dim) {
   return std::size_t(reusable_rows) * std::size_t(heads) *
@@ -54,14 +55,17 @@ std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes) noexcept {
   if (mem.total_bytes == 0) return std::numeric_limits<std::size_t>::max();
   const std::size_t avail = mem.effective_available_bytes();
   constexpr std::size_t k_min_headroom_bytes = std::size_t(2) << 30;
-  constexpr std::size_t k_tight_host_bytes = std::size_t(16) << 30;
   const std::size_t pool = avail + current_owned_bytes;
   if (pool <= k_min_headroom_bytes) return 0;
-  const double frac = (mem.total_bytes <= k_tight_host_bytes) ? 0.25 : k_max_host_pin_fraction;
+  const double frac = os::prefers_nvme_spill() ? k_tight_host_pin_fraction : k_max_host_pin_fraction;
   const std::size_t raw = std::min(pool - k_min_headroom_bytes, std::size_t(double(pool) * frac));
   const std::size_t pin_lim = os::host_pin_limit_bytes();
   const std::size_t cur_pin = Pinned::total_pinned_bytes();
-  const std::size_t pin_rem = pin_lim > cur_pin ? (pin_lim - cur_pin) + current_owned_bytes : current_owned_bytes;
+  const std::size_t headroom_pin = pin_lim > cur_pin ? (pin_lim - cur_pin) : std::size_t(0);
+  const std::size_t pin_rem =
+      headroom_pin > (std::numeric_limits<std::size_t>::max() - current_owned_bytes)
+          ? std::numeric_limits<std::size_t>::max()
+          : (headroom_pin + current_owned_bytes);
   return std::min(raw, pin_rem);
 }
 

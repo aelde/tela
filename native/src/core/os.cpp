@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -65,11 +66,12 @@ std::optional<std::size_t> parse_env_mb_bytes(const char* name) noexcept {
   return static_cast<std::size_t>(mb) << 20;
 }
 
-std::atomic<std::size_t> g_host_ram_budget_bytes{0};
+constexpr std::size_t k_ram_budget_unset = std::numeric_limits<std::size_t>::max();
+std::atomic<std::size_t> g_host_ram_budget_bytes{k_ram_budget_unset};
 
 std::size_t host_mem_override_bytes() noexcept {
   const std::size_t explicit_bytes = g_host_ram_budget_bytes.load(std::memory_order_acquire);
-  if (explicit_bytes > 0) return explicit_bytes;
+  if (explicit_bytes != k_ram_budget_unset) return explicit_bytes;
   const auto parsed = parse_env_mb_bytes("H3_HOST_RAM_MB");
   return parsed && *parsed > 0 ? *parsed : 0;
 }
@@ -196,7 +198,6 @@ LinuxMemInfo read_proc_meminfo() noexcept {
   return info;
 }
 
-#ifdef __linux__
 std::optional<std::size_t> read_cgroup_u64(const fs::path& path) noexcept {
   try {
     std::ifstream in(path);
@@ -211,42 +212,18 @@ std::optional<std::size_t> read_cgroup_u64(const fs::path& path) noexcept {
   }
 }
 
-struct CgroupMemCap {
-  std::size_t limit = std::numeric_limits<std::size_t>::max();
-  std::size_t available = std::numeric_limits<std::size_t>::max();
-};
-
-CgroupMemCap read_cgroup_v2_mem() noexcept {
-  CgroupMemCap cap;
+std::size_t read_cgroup_stat_field(const fs::path& path, const char* field) noexcept {
   try {
-    std::ifstream cg("/proc/self/cgroup");
-    std::string rel;
-    for (std::string line; std::getline(cg, line);) {
-      if (line.rfind("0::", 0) == 0) {
-        rel = line.substr(3);
-        break;
-      }
-    }
-    while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n')) rel.pop_back();
-    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
-    const fs::path root_dir("/sys/fs/cgroup");
-    fs::path dir = rel.empty() ? root_dir : (root_dir / rel);
-    for (int depth = 0; depth < 64; ++depth) {
-      if (const auto lim = read_cgroup_u64(dir / "memory.max")) {
-        cap.limit = std::min(cap.limit, *lim);
-        const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
-        cap.available = std::min(cap.available, *lim > cur ? *lim - cur : std::size_t(0));
-      }
-      if (dir == root_dir) break;
-      const fs::path parent = dir.parent_path();
-      if (parent.empty() || parent == dir) break;
-      dir = parent;
+    std::ifstream in(path);
+    std::string key;
+    unsigned long long val = 0;
+    while (in >> key >> val) {
+      if (key == field) return static_cast<std::size_t>(val);
     }
   } catch (...) {
   }
-  return cap;
+  return 0;
 }
-#endif
 
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
 std::size_t free_huge_buddy_bytes() noexcept {
@@ -526,7 +503,7 @@ MappedFile::MappedFile() noexcept = default;
 MappedFile::MappedFile(const fs::path& path) : path_(path) {
   auto direct = std::make_unique<DirectState>();
 #ifdef _WIN32
-  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                             FILE_FLAG_OVERLAPPED, nullptr);
   if (file == INVALID_HANDLE_VALUE)
     throw std::runtime_error(path.string() + ": cannot open (win32 error " + std::to_string(GetLastError()) + ")");
@@ -657,16 +634,17 @@ void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const no
     ::madvise(const_cast<std::byte*>(data_) + begin, end - begin, MADV_DONTNEED);
 #ifdef __linux__
     if (direct_ && !path_.empty()) {
-      std::call_once(direct_->cached_open_once, [&] {
+      const int existing = direct_->cached_fd;
+      if (existing >= 0) {
+        (void)::posix_fadvise(existing, static_cast<off_t>(begin), static_cast<off_t>(end - begin),
+                              POSIX_FADV_DONTNEED);
+      } else {
         const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
-          (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-          direct_->cached_fd = fd;
+          (void)::posix_fadvise(fd, static_cast<off_t>(begin), static_cast<off_t>(end - begin),
+                                POSIX_FADV_DONTNEED);
+          ::close(fd);
         }
-      });
-      if (direct_->cached_fd >= 0) {
-        (void)::posix_fadvise(direct_->cached_fd, static_cast<off_t>(begin), static_cast<off_t>(end - begin),
-                              POSIX_FADV_DONTNEED);
       }
     }
 #endif
@@ -879,7 +857,7 @@ std::size_t MappedFile::direct_align_bytes() const noexcept {
   if (!direct_ || size_ == 0 || path_.empty()) return 0;
   std::call_once(direct_->open_once, [&] {
 #ifdef _WIN32
-    HANDLE h = CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+    HANDLE h = CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
       std::size_t align = k_direct_align_min_bytes;
@@ -971,17 +949,7 @@ bool MappedFile::prefers_file_backed_tail(std::size_t need_bytes) noexcept {
   (void)need_bytes;
   return true;
 #else
-  if (host_ram_budget_bytes() > 0) return true;
-  const HostMemInfo mem = host_mem_info();
-  if (mem.total_bytes == 0) return false;
-  constexpr std::size_t k_tight_host_bytes = std::size_t(24) << 30;
-  constexpr std::size_t k_tail_headroom_bytes = std::size_t(4) << 30;
-  if (mem.total_bytes <= k_tight_host_bytes) return true;
-  if (need_bytes > 0) {
-    const std::size_t avail = mem.effective_available_bytes();
-    return avail < k_tail_headroom_bytes || need_bytes > avail - k_tail_headroom_bytes;
-  }
-  return false;
+  return prefers_nvme_spill(need_bytes);
 #endif
 }
 
@@ -996,11 +964,8 @@ bool MappedFile::prefers_cached_read() const noexcept {
 bool MappedFile::prefers_cached_read_cold() const noexcept {
 #ifdef __linux__
   if (!direct_ || size_ == 0 || path_.empty()) return false;
+  if (prefers_nvme_spill()) return false;
   std::call_once(direct_->cache_fit_once, [&] {
-    if (prefers_file_backed_tail()) {
-      direct_->cold_use_cached = false;
-      return;
-    }
     const HostMemInfo mem = host_mem_info();
     if (mem.total_bytes == 0) {
       direct_->cold_use_cached = false;
@@ -1023,7 +988,7 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
     throw std::out_of_range("MappedFile::read_cached: range past end");
 #ifdef _WIN32
   std::call_once(direct_->cached_open_once, [&] {
-    HANDLE h = ReOpenFile(file_handle_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+    HANDLE h = ReOpenFile(file_handle_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                           FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN);
     if (h != INVALID_HANDLE_VALUE) direct_->cached_handle = h;
   });
@@ -1419,7 +1384,7 @@ HostMemInfo host_mem_info() noexcept {
   info.commit_available_bytes = lm.available;
   info.reclaimable_ws_bytes = 0;
 #ifdef __linux__
-  const CgroupMemCap cg = read_cgroup_v2_mem();
+  const detail::CgroupMemCap cg = detail::read_cgroup_v2_mem_at("/proc/self/cgroup", "/sys/fs/cgroup");
   if (cg.limit < std::numeric_limits<std::size_t>::max()) {
     info.total_bytes = info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit) : cg.limit;
     info.available_bytes = std::min(info.available_bytes, cg.available);
@@ -1508,6 +1473,73 @@ void set_host_ram_budget_bytes(std::size_t bytes) noexcept {
   g_host_ram_budget_bytes.store(bytes, std::memory_order_release);
 }
 
+void clear_host_ram_budget_bytes() noexcept {
+  g_host_ram_budget_bytes.store(k_ram_budget_unset, std::memory_order_release);
+}
+
+bool prefers_nvme_spill(std::size_t need_bytes) noexcept {
+  const HostMemInfo mem = host_mem_info();
+  if (mem.total_bytes == 0) return false;
+  constexpr std::size_t k_tight_host_bytes = std::size_t(24) << 30;
+  constexpr std::size_t k_tail_headroom_bytes = std::size_t(4) << 30;
+  if (mem.total_bytes <= k_tight_host_bytes) return true;
+  if (need_bytes > 0) {
+    const std::size_t avail = mem.effective_available_bytes();
+    return avail < k_tail_headroom_bytes || need_bytes > avail - k_tail_headroom_bytes;
+  }
+  return false;
+}
+
+bool prefers_parallel_direct() noexcept {
+#ifdef _WIN32
+  return true;
+#else
+  return false;
+#endif
+}
+
+namespace detail {
+
+CgroupMemCap read_cgroup_v2_mem_at(const fs::path& proc_cgroup_path, const fs::path& cgroup_root) noexcept {
+  CgroupMemCap cap;
+  try {
+    std::ifstream cg(proc_cgroup_path);
+    if (!cg) return cap;
+    std::string rel;
+    bool found = false;
+    for (std::string line; std::getline(cg, line);) {
+      if (line.rfind("0::", 0) == 0) {
+        rel = line.substr(3);
+        found = true;
+        break;
+      }
+    }
+    if (!found) return cap;
+    while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n')) rel.pop_back();
+    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+    fs::path dir = rel.empty() ? cgroup_root : (cgroup_root / rel);
+    for (int depth = 0; depth < 64; ++depth) {
+      if (const auto lim = read_cgroup_u64(dir / "memory.max")) {
+        cap.limit = std::min(cap.limit, *lim);
+        const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
+        const std::size_t inactive_file = read_cgroup_stat_field(dir / "memory.stat", "inactive_file");
+        const std::size_t free_part = *lim > cur ? *lim - cur : std::size_t(0);
+        const std::size_t avail =
+            inactive_file >= *lim - free_part ? *lim : (free_part + inactive_file);
+        cap.available = std::min(cap.available, avail);
+      }
+      if (dir == cgroup_root) break;
+      const fs::path parent = dir.parent_path();
+      if (parent.empty() || parent == dir) break;
+      dir = parent;
+    }
+  } catch (...) {
+  }
+  return cap;
+}
+
+}
+
 std::size_t host_pin_limit_bytes() noexcept {
   if (const auto parsed = parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB")) return *parsed;
   const std::size_t total = host_mem_total_bytes();
@@ -1571,6 +1603,191 @@ void drop_file_cache(std::FILE* fp) noexcept {
   }
 #else
   (void)fp;
+#endif
+}
+
+DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) : path_(path) {
+  if (preallocate_bytes == 0 || (preallocate_bytes & (k_align_bytes - 1)) != 0)
+    throw std::invalid_argument("DirectWriter: preallocate_bytes must be a positive 4096B multiple");
+#ifdef _WIN32
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS,
+                         FILE_FLAG_WRITE_THROUGH, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    throw std::runtime_error("DirectWriter: cannot create " + path.string() + " (win32 error " +
+                             std::to_string(GetLastError()) + "); pass --spill-dir <dir>");
+  }
+  LARGE_INTEGER li{};
+  li.QuadPart = static_cast<LONGLONG>(preallocate_bytes);
+  if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) {
+    const DWORD err = GetLastError();
+    CloseHandle(h);
+    throw std::runtime_error("DirectWriter: resize failed for " + path.string() + " (win32 error " +
+                             std::to_string(err) + "); pass --spill-dir <dir>");
+  }
+  handle_ = h;
+  is_direct_ = false;
+#else
+  int fd = -1;
+#ifdef __linux__
+  fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC | O_DIRECT, 0600);
+  if (fd >= 0) {
+    is_direct_ = true;
+  } else if (errno == EINVAL || errno == EOPNOTSUPP) {
+    fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
+    is_direct_ = false;
+  }
+#else
+  fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
+  is_direct_ = false;
+#endif
+  if (fd < 0) {
+    throw std::runtime_error("DirectWriter: cannot create " + path.string() + ": " + std::strerror(errno) +
+                             "; pass --spill-dir <dir>");
+  }
+  if (::ftruncate(fd, static_cast<off_t>(preallocate_bytes)) != 0) {
+    const int err = errno;
+    ::close(fd);
+    throw std::runtime_error("DirectWriter: ftruncate failed for " + path.string() + ": " + std::strerror(err) +
+                             "; pass --spill-dir <dir>");
+  }
+  fd_ = fd;
+#endif
+}
+
+DirectWriter::~DirectWriter() noexcept { close(); }
+
+DirectWriter::DirectWriter(DirectWriter&& other) noexcept
+    : path_(std::move(other.path_)),
+#ifdef _WIN32
+      handle_(std::exchange(other.handle_, nullptr)),
+#else
+      fd_(std::exchange(other.fd_, -1)),
+#endif
+      is_direct_(std::exchange(other.is_direct_, false)) {}
+
+DirectWriter& DirectWriter::operator=(DirectWriter&& other) noexcept {
+  if (this != &other) {
+    close();
+    path_ = std::move(other.path_);
+#ifdef _WIN32
+    handle_ = std::exchange(other.handle_, nullptr);
+#else
+    fd_ = std::exchange(other.fd_, -1);
+#endif
+    is_direct_ = std::exchange(other.is_direct_, false);
+  }
+  return *this;
+}
+
+void DirectWriter::close() noexcept {
+#ifdef _WIN32
+  if (handle_) {
+    CloseHandle(static_cast<HANDLE>(handle_));
+    handle_ = nullptr;
+  }
+#else
+  if (fd_ >= 0) {
+    ::close(fd_);
+    fd_ = -1;
+  }
+#endif
+  is_direct_ = false;
+}
+
+void DirectWriter::pwrite_aligned(std::size_t aligned_offset, const void* aligned_buf, std::size_t aligned_bytes) {
+  if (aligned_bytes == 0) return;
+  const auto* p = static_cast<const std::byte*>(aligned_buf);
+#ifdef _WIN32
+  std::size_t done = 0;
+  while (done < aligned_bytes) {
+    const DWORD req = static_cast<DWORD>(std::min<std::size_t>(aligned_bytes - done, std::size_t(64) << 20));
+    OVERLAPPED ov{};
+    const std::uint64_t pos = static_cast<std::uint64_t>(aligned_offset + done);
+    ov.Offset = static_cast<DWORD>(pos & 0xffffffffULL);
+    ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+    DWORD wrote = 0;
+    if (!WriteFile(static_cast<HANDLE>(handle_), p + done, req, &wrote, &ov) || wrote == 0) {
+      throw std::runtime_error("DirectWriter: write failed for " + path_.string() + " (win32 error " +
+                               std::to_string(GetLastError()) + "); pass --spill-dir <dir>");
+    }
+    done += wrote;
+  }
+#else
+  constexpr std::size_t k_max_req = std::size_t(64) << 20;
+  std::size_t done = 0;
+  while (done < aligned_bytes) {
+    const std::size_t req = std::min(aligned_bytes - done, k_max_req);
+    const ssize_t n = ::pwrite(fd_, p + done, req, static_cast<off_t>(aligned_offset + done));
+    if (n > 0) {
+      done += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+#ifdef __linux__
+    if (n < 0 && errno == EINVAL && is_direct_) {
+      const int flags = ::fcntl(fd_, F_GETFL);
+      if (flags >= 0) (void)::fcntl(fd_, F_SETFL, flags & ~O_DIRECT);
+      is_direct_ = false;
+      continue;
+    }
+#endif
+    const int err = n < 0 ? errno : EIO;
+    throw std::runtime_error("DirectWriter: pwrite failed for " + path_.string() + ": " + std::strerror(err) +
+                             "; pass --spill-dir <dir>");
+  }
+#endif
+}
+
+void DirectWriter::write_at(std::size_t aligned_offset, const void* src, std::size_t bytes) {
+  if (bytes == 0) return;
+  if ((aligned_offset & (k_align_bytes - 1)) != 0)
+    throw std::invalid_argument("DirectWriter::write_at: offset must be 4096B aligned");
+  const auto* p = static_cast<const std::byte*>(src);
+  const bool src_aligned = (reinterpret_cast<std::uintptr_t>(p) & (k_align_bytes - 1)) == 0;
+  if (src_aligned || !is_direct_) {
+    const std::size_t full = bytes & ~(k_align_bytes - 1);
+    if (full > 0) pwrite_aligned(aligned_offset, p, full);
+    const std::size_t rem = bytes - full;
+    if (rem > 0) {
+      alignas(k_align_bytes) std::byte tail[k_align_bytes]{};
+      std::memcpy(tail, p + full, rem);
+      pwrite_aligned(aligned_offset + full, tail, k_align_bytes);
+    }
+    return;
+  }
+  constexpr std::size_t k_bounce = std::size_t(4) << 20;
+  const std::size_t buf_bytes = std::min(round_up(bytes, k_align_bytes), k_bounce);
+  auto* bounce = static_cast<std::byte*>(alloc_host(buf_bytes));
+  struct FreeGuard {
+    std::byte* ptr;
+    std::size_t n;
+    ~FreeGuard() noexcept { free_host(ptr, n); }
+  } guard{bounce, buf_bytes};
+  for (std::size_t off = 0; off < bytes; off += buf_bytes) {
+    const std::size_t chunk = std::min(buf_bytes, bytes - off);
+    const std::size_t aligned_chunk = round_up(chunk, k_align_bytes);
+    std::memcpy(bounce, p + off, chunk);
+    if (aligned_chunk > chunk) std::memset(bounce + chunk, 0, aligned_chunk - chunk);
+    pwrite_aligned(aligned_offset + off, bounce, aligned_chunk);
+  }
+}
+
+void DirectWriter::flush_range(std::size_t aligned_offset, std::size_t aligned_bytes) noexcept {
+  if (is_direct_ || aligned_bytes == 0) return;
+#ifdef _WIN32
+  (void)aligned_offset;
+  if (handle_) (void)FlushFileBuffers(static_cast<HANDLE>(handle_));
+  trim_working_set(std::size_t(256) << 20);
+#elif defined(__linux__)
+  if (fd_ >= 0) {
+    (void)::sync_file_range(fd_, static_cast<off64_t>(aligned_offset), static_cast<off64_t>(aligned_bytes),
+                            SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+    (void)::posix_fadvise(fd_, static_cast<off_t>(aligned_offset), static_cast<off_t>(aligned_bytes),
+                          POSIX_FADV_DONTNEED);
+  }
+#else
+  (void)aligned_offset;
 #endif
 }
 

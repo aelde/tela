@@ -332,7 +332,6 @@ struct Codecs::Impl {
         .added_tokens = model::prompt_format::added_tokens(),
         .saliency_layers = {24, 40},
         .spill_dir = paths.spill_dir,
-        .spill_session = paths.spill_session,
     };
     auto loaded = text_encoder::open(paths.text_encoder, tokenizer_dir, opts);
     std::lock_guard<std::mutex> lock(state_mu);
@@ -358,7 +357,7 @@ struct Codecs::Impl {
     consume_prefetch();
     return ensure_slot(video_dec, [&] {
       check_file(paths.video_vae_decode, "video VAE decoder");
-      return init_video_dec(vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, 0, nullptr, paths.spill_session, paths.spill_dir),
+      return init_video_dec(vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, 0, nullptr, paths.spill_dir),
                             paths.vae_decode_precision);
     });
   }
@@ -967,14 +966,22 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
 
   std::size_t total_bytes = 0;
   for (Stage st : todo) {
-    if (st == Stage::video_dec) total_bytes += vae::Decoder::host_bytes(impl_->paths.vae_decode_precision);
-    else if (st == Stage::image_dec) total_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
-    else if (st == Stage::audio_dec) total_bytes += audio_vae::decode_weight_bytes();
+    if (st == Stage::video_dec) {
+      const std::size_t full_bytes = vae::Decoder::host_bytes(impl_->paths.vae_decode_precision);
+      total_bytes += os::prefers_nvme_spill(full_bytes)
+                         ? vae::Decoder::spilled_host_bytes(impl_->paths.vae_decode_precision)
+                         : full_bytes;
+    } else if (st == Stage::image_dec) {
+      total_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
+    } else if (st == Stage::audio_dec) {
+      total_bytes += audio_vae::decode_weight_bytes();
+    }
   }
-  constexpr std::size_t k_prefetch_headroom_bytes = std::size_t(4) << 30;
   const os::HostMemInfo mem = os::host_mem_info();
+  const std::size_t headroom_bytes =
+      mem.total_bytes > 0 ? std::min(std::size_t(4) << 30, mem.total_bytes / 4) : (std::size_t(4) << 30);
   const std::size_t avail_bytes = mem.effective_available_bytes();
-  if (mem.total_bytes > 0 && avail_bytes < total_bytes + k_prefetch_headroom_bytes) return {};
+  if (mem.total_bytes > 0 && avail_bytes < total_bytes + headroom_bytes) return {};
 
   auto cancel = std::make_shared<std::atomic<bool>>(false);
   auto fut = std::async(
@@ -985,7 +992,7 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
           if (cancel->load(std::memory_order_acquire)) break;
           if (st == Stage::video_dec)
             res.video_dec =
-                vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, threads, cancel.get(), paths.spill_session, paths.spill_dir);
+                vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, threads, cancel.get(), paths.spill_dir);
           else if (st == Stage::image_dec)
             res.image_dec = vae::ImageDecoder::load(paths.image_vae, threads, cancel.get());
           else if (st == Stage::audio_dec)

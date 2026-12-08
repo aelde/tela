@@ -9,6 +9,7 @@
 
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -26,7 +27,9 @@ void on_signal(int) { g_stop = 1; }
 
 int main(int argc, char** argv) {
 #ifdef __linux__
+  const pid_t orig_ppid = ::getppid();
   (void)::prctl(PR_SET_PDEATHSIG, SIGKILL);
+  if (::getppid() != orig_ppid) ::_exit(1);
 #endif
   long long leave_mib = -1;
   int device = 0;

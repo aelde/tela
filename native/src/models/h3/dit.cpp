@@ -461,7 +461,8 @@ void run_dit_blocks_eager(Model& model, const Request& request, int step, const 
     const std::size_t expected_pieces = std::size_t(block_count - model.resident_blocks) * pieces_per_block;
     if (b.stream_ring == nullptr || model.stream_pieces.copies.size() != expected_pieces)
       throw std::logic_error("evaluate: stream_ring or stream_pieces not prepared for streamed blocks");
-    ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, model.heap.stream_uploader());
+    PinnedUploader* ring_up = model.heap.stream_uploader() ? model.heap.stream_uploader() : model.branch_heap.stream_uploader();
+    ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
     ring->prefetch();
   }
   gpu::PaceWindow pace_window;

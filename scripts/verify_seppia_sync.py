@@ -42,6 +42,9 @@ def main() -> int:
     args = ap.parse_args()
 
     entries = parse_manifest(args.manifest)
+    if not entries:
+        print(f"EMPTY manifest: {args.manifest}", file=sys.stderr)
+        return 1
     if args.write_manifest:
         out_lines = []
         for _, tela_rel, seppia_rel in entries:

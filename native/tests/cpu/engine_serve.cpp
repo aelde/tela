@@ -845,6 +845,12 @@ int main() {
                                      R"({"prompt":"x","out":"/o.mp4","gpu_limit":true})",
                                      R"({"prompt":"x","out":"/o.mp4","gpu_limit":50.5})"})
           expect_err([bad_body] { (void)cli::parse_render_json(bad_body); }, "gpu_limit", "invalid gpu_limit rejected in JSON");
+        for (const char* blocked_opt : {R"({"prompt":"x","out":"/o.mp4","options":["spill_dir=/tmp/x"]})",
+                                        R"({"prompt":"x","out":"/o.mp4","options":["spill-dir=/tmp/x"]})",
+                                        R"({"prompt":"x","out":"/o.mp4","options":["ram_budget=8gb"]})",
+                                        R"({"prompt":"x","out":"/o.mp4","options":["ram-budget=8gb"]})"})
+          expect_err([blocked_opt] { (void)cli::parse_render_json(blocked_opt); }, "options",
+                     "per-request spill_dir/ram_budget blocked");
       }
       {
         const cli::ParsedRef r1 = cli::parse_ref_spec(R"(E:\path\img.png)");

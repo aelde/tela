@@ -59,22 +59,30 @@
     },
     {
       "name": "cpu-asan",
-      "inherits": "sm89",
       "displayName": "CPU tests with ASan + UBSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "H3_TESTS": "ON",
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
-        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined"
       }
     },
     {
       "name": "cpu-tsan",
-      "inherits": "sm89",
       "displayName": "CPU tests with TSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "H3_TESTS": "ON",
         "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
-        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread"
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
       }
     }
   ],
@@ -160,7 +168,7 @@
       },
       "filter": {
         "include": {
-          "label": "cpu"
+          "name": "^(core_os|core_arena|core_duty|core_oom_report|core_ring_pin|core_safetensors|core_safetensors_sharded|vram_pick|spill_file_lifecycle_and_stale_sweep|os_cgroup_mem_info|concurrency)$"
         }
       }
     },
@@ -172,7 +180,7 @@
       },
       "filter": {
         "include": {
-          "label": "cpu"
+          "name": "^(core_os|core_arena|core_duty|core_oom_report|core_ring_pin|core_safetensors|core_safetensors_sharded|vram_pick|spill_file_lifecycle_and_stale_sweep|os_cgroup_mem_info|concurrency)$"
         }
       }
     }
