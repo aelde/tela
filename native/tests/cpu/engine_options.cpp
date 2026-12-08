@@ -419,6 +419,10 @@ int main() {
                {"no such guide guide.mp4"});
     expect_cli(h3_bin, {"render", "--ref", "a.png", "--ref", "b.png:0x1000", "-o", "out.mp4"}, {"positive"});
     expect_cli(h3_bin, {"render", "--ref", "a.png", "--ref", "b.png:0mp", "-o", "out.mp4"}, {"positive"});
+    expect_cli(h3_bin, {"render", "--preview-scale"}, {"missing value for --preview-scale"});
+    expect_cli(h3_bin, {"render", "--preview-scale=nan"}, {"--preview-scale must be a finite number"});
+    for (const char* scale : {"0.49", "4.01"})
+      expect_cli(h3_bin, {"render", "--preview-scale", scale}, {"--preview-scale must be in [0.5, 4]"});
     expect_cli(h3_bin, {"render", "--size", "bad", "-o", "out.mp4"}, {"--size"});
     expect_cli(h3_bin, {"render", "--size", "-100x1000", "-o", "out.mp4"}, {"positive"});
     expect_cli(h3_bin, {"render", "--size", "0mp", "-o", "out.mp4"}, {"positive"});

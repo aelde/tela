@@ -756,6 +756,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--window-blend <mode>` | `auto` | Overlap blend mode: `auto` (picks `pin` for T2V/I2V and `average` for guided V2V), `warmup[:steps[:carry]]` (e.g. `warmup:4:5` sequential warm-up + joint MultiDiffusion polish), `pin[:carry]`, or `average` |
 | `--window-rope <mode>` | `local` | Window RoPE mode: `local` or `global` |
 | `--preview <mode>` | `auto` | Live CLI HUD: `auto` on TTY, `on`, or `off` |
+| `--preview-scale <factor>` | `1` | Scale the live still or animated preview to fit the terminal. Also scales the final Kitty image’s 256-pixel longest-edge limit. For example, `--preview-scale 2` allows up to 512 pixels. Accepts `0.5` through `4`. |
 | `--device <idx>` | `0` | CUDA GPU index |
 
 ---

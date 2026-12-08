@@ -148,6 +148,20 @@ void test_grid_and_resize() {
   const cli::PreviewGrid narrow = cli::fit_preview_grid(82, 46, 74);
   require(narrow.cols + 2 + 56 <= 74, "narrow terminal shrinks preview to prevent wrap");
 
+  const auto half = cli::fit_preview_grid(64, 64, 160, 60, 0.5f);
+  const auto twice = cli::fit_preview_grid(64, 64, 160, 60, 2.0f);
+  require(half.rows == 10 && half.cols == 20, "half scale keeps all five HUD lines");
+  require(twice.rows == 40 && twice.cols == 80, "double scale on a roomy terminal");
+
+  const auto clipped = cli::fit_preview_grid(46, 82, 80, 24, 4.0f);
+  require(clipped.rows == compact.rows && clipped.cols == compact.cols, "large preview respects terminal bounds");
+  require(cli::fit_preview_grid(82, 46, 80, 24, 0.5f).rows >= 9, "compact HUD retains its status lines");
+
+  const auto pane = cli::fit_preview_grid(64, 64, 36, 24, 4.0f);
+  require(pane.cols <= 12 && pane.rows <= 24, "scaled preview fits a split terminal");
+  const auto tiny = cli::fit_preview_grid(64, 64, 5, 6, 4.0f);
+  require(tiny.cols <= 5 && tiny.rows <= 6, "preview fits even when status lines must be clipped");
+
   std::vector<std::uint8_t> src = {
       0, 100, 200,  200, 100, 0,
       0, 100, 200,  200, 100, 0,
@@ -263,6 +277,10 @@ void test_kitty_graphics() {
   require(cli::kitty_preview_size(1280, 720) == std::pair<int, int>(256, 144), "16:9 landscape -> 256x144");
   require(cli::kitty_preview_size(1024, 1024) == std::pair<int, int>(256, 256), "square -> 256x256");
   require(cli::kitty_preview_size(128, 96) == std::pair<int, int>(128, 96), "small input not upscaled");
+
+  require(cli::kitty_preview_size(1280, 720, 0.5f) == std::pair<int, int>(128, 72), "half-scale Kitty image");
+  require(cli::kitty_preview_size(720, 1280, 2.0f) == std::pair<int, int>(288, 512), "double-scale Kitty image");
+  require(cli::kitty_preview_size(320, 240, 4.0f) == std::pair<int, int>(320, 240), "scale capped by decoded size");
 
   const std::vector<std::uint8_t> small_rgb = {10, 20, 30, 40, 50, 60};
   const std::string small_apc = cli::render_kitty_image(small_rgb.data(), 2, 1, 10, 5);

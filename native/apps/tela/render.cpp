@@ -35,6 +35,7 @@ struct RenderCli {
   bool has_prompt = false;
   bool has_name = false;
   bool dry_run = false;
+  float preview_scale = 1.0f;
 };
 
 struct ShotEntry {
@@ -147,6 +148,9 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       cli.has_name = true;
     } else if (norm == "request") {
       cli.request = cur.need(key, eq);
+    } else if (norm == "preview-scale") {
+      cli.preview_scale = parse_flag_float(key, cur.need(key, eq));
+      if (cli.preview_scale < 0.5f || cli.preview_scale > 4.0f) usage("--preview-scale must be in [0.5, 4]");
     } else if (norm == "dry-run" || norm == "explain") {
       cli.dry_run = eq ? parse::toggle(key, *eq) : true;
     } else if (norm == "cfg" || norm == "size" || norm == "seed" || norm == "width" || norm == "height" ||
@@ -372,7 +376,7 @@ struct RelayDetach {
   ~RelayDetach() { if (handle) h3_set_progress(handle, nullptr, nullptr); }
 };
 
-h3_outputs render_with_hud(const Engine& engine, const h3_inputs& inputs, const std::string& name,
+h3_outputs render_with_hud(const Engine& engine, const h3_inputs& inputs, const std::string& name, float preview_scale,
                            HudDetachGuard& open_guard, bool& had_preview,
                            const output_name::Spec* out_spec = nullptr,
                            const output_name::Fields* preview_fields = nullptr) {
@@ -389,7 +393,7 @@ h3_outputs render_with_hud(const Engine& engine, const h3_inputs& inputs, const 
   std::unique_ptr<PreviewHud> clip_hud;
   HudRelay relay{nullptr, out_spec, preview_fields ? *preview_fields : output_name::Fields{}};
   if (is_preview_enabled(h3_preview_mode(engine.handle), 2)) {
-    clip_hud = std::make_unique<PreviewHud>(name);
+    clip_hud = std::make_unique<PreviewHud>(name, preview_scale);
     relay.hud = clip_hud.get();
     if (out_spec && preview_fields) h3_set_progress(engine.handle, HudRelay::callback, &relay);
     else h3_set_progress(engine.handle, PreviewHud::callback, clip_hud.get());
@@ -423,13 +427,13 @@ void run_request(const RenderCli& cli) {
   const auto scalar = [&](const char* name) { return *reinterpret_cast<const std::int32_t*>(request.at(name).data); };
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
-    open_hud = std::make_unique<PreviewHud>(cli.output.filename().string());
+    open_hud = std::make_unique<PreviewHud>(cli.output.filename().string(), cli.preview_scale);
   const Engine engine(cli.spec.options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
   h3_inputs inputs{};
   inputs.request = cli.request.c_str();
   bool had_preview = false;
-  const h3_outputs out = render_with_hud(engine, inputs, cli.output.filename().string(), detach, had_preview);
+  const h3_outputs out = render_with_hud(engine, inputs, cli.output.filename().string(), cli.preview_scale, detach, had_preview);
   h3_output_spec spec{};
   h3_get_output_spec(engine.handle, &spec);
   const std::vector<std::int64_t> shape = {
@@ -498,7 +502,8 @@ void run_clips(const RenderCli& cli) {
 
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(engine_options), 2))
-    open_hud = std::make_unique<PreviewHud>(cli.output.empty() ? std::string("render") : cli.output.filename().string());
+    open_hud = std::make_unique<PreviewHud>(cli.output.empty() ? std::string("render") : cli.output.filename().string(),
+                                            cli.preview_scale);
   const Engine engine(engine_options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
@@ -527,7 +532,7 @@ void run_clips(const RenderCli& cli) {
                                             cli.spec.width, cli.spec.height, eff_frames, cli.spec.seed,
                                             cli.spec.prompt_neg, cli.spec.cfg);
       bool had_preview = false;
-      const h3_outputs out = render_with_hud(engine, inputs, hud_name, detach, had_preview, &out_spec, &pre_fields);
+      const h3_outputs out = render_with_hud(engine, inputs, hud_name, cli.preview_scale, detach, had_preview, &out_spec, &pre_fields);
       h3_output_spec out_meta{};
       h3_get_output_spec(engine.handle, &out_meta);
       const double fps = out_meta.fps > 0.f ? double(out_meta.fps) : 24.0;
@@ -606,7 +611,7 @@ void run_shots(const RenderCli& cli) {
 
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
-    open_hud = std::make_unique<PreviewHud>("storyboard");
+    open_hud = std::make_unique<PreviewHud>("storyboard", cli.preview_scale);
   const Engine engine(cli.spec.options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
@@ -651,7 +656,7 @@ void run_shots(const RenderCli& cli) {
                                           final_w, final_h, eff_frames, seed, pneg, cfg);
     bool had_preview = false;
     const std::string label = "shot_" + std::to_string(i + 1) + "_" + std::to_string(shots.size());
-    const h3_outputs out = render_with_hud(engine, inputs, label, detach, had_preview);
+    const h3_outputs out = render_with_hud(engine, inputs, label, cli.preview_scale, detach, had_preview);
     final_w = out.width;
     final_h = out.height;
     total_frames += out.frame_count;

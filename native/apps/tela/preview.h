@@ -59,7 +59,7 @@ struct HudSnapshot {
 bool is_preview_enabled(int mode, bool is_tty, const char* term);
 bool is_preview_enabled(int mode, int fd);
 std::vector<int> select_keyframe_indices(int video_t, int max_frames = k_max_preview_frames);
-PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols = 0, int term_rows = 0);
+PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols = 0, int term_rows = 0, float scale = 1.0f);
 void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t* rgb_out);
 void resize_rgb(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h);
 void downsample_rgb_box(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h);
@@ -69,7 +69,7 @@ bool supports_kitty_graphics(std::string_view proto, std::string_view kitty_wind
                              std::string_view term, std::string_view no_color,
                              std::string_view tmux = {}, std::string_view sty = {});
 bool supports_kitty_graphics();
-std::pair<int, int> kitty_preview_size(int decoded_w, int decoded_h, int max_edge = 256);
+std::pair<int, int> kitty_preview_size(int decoded_w, int decoded_h, float scale = 1.0f);
 std::string render_kitty_image(const std::uint8_t* rgb, int w, int h, int cols, int rows);
 void encode_halfblock_row(const std::uint8_t* rgb, int w, int y0, int y1, std::string& out);
 std::vector<std::uint8_t> sfumato_levels(float fraction, int width = 24);
@@ -89,7 +89,7 @@ void install_cli_signal_handlers();
 
 class PreviewHud {
  public:
-  explicit PreviewHud(std::string output_name);
+  explicit PreviewHud(std::string output_name, float scale = 1.0f);
   ~PreviewHud();
   PreviewHud(const PreviewHud&) = delete;
   PreviewHud& operator=(const PreviewHud&) = delete;
@@ -140,6 +140,7 @@ class PreviewHud {
   void* last_stream_ = nullptr;
 
   HudSnapshot snap_;
+  const float scale_;
   PreviewGrid grid_;
   std::uint64_t grid_gen_ = 0;
   std::chrono::steady_clock::time_point render_t0_{}, stage_t0_{}, last_anim_t_{};

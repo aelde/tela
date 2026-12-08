@@ -70,7 +70,7 @@ void query_term_size(int, int& cols, int& rows) {
   CONSOLE_SCREEN_BUFFER_INFO csbi{};
   if (::GetConsoleScreenBufferInfo(::GetStdHandle(STD_ERROR_HANDLE), &csbi)) {
     const int w = csbi.srWindow.Right - csbi.srWindow.Left + 1;
-    if (w >= 40) { cols = w; rows = csbi.srWindow.Bottom - csbi.srWindow.Top + 1; return; }
+    if (w > 0) { cols = w; rows = csbi.srWindow.Bottom - csbi.srWindow.Top + 1; return; }
   }
   cols = rows = 0;
 }
@@ -96,7 +96,7 @@ void restore_signal_handlers() {
 }
 void query_term_size(int fd, int& cols, int& rows) {
   struct winsize ws {};
-  if (::ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40) { cols = int(ws.ws_col); rows = int(ws.ws_row); }
+  if (::ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) { cols = int(ws.ws_col); rows = int(ws.ws_row); }
   else { cols = rows = 0; }
 }
 #define H3_DUP ::dup
@@ -108,9 +108,10 @@ void query_term_size(int fd, int& cols, int& rows) {
 
 double elapsed_sec(Clock::time_point from) { return std::chrono::duration<double>(Clock::now() - from).count(); }
 
-std::string build_kitty_preview_apc(const std::uint8_t* decoded_rgb, int decoded_w, int decoded_h, const PreviewGrid& grid) {
+std::string build_kitty_preview_apc(const std::uint8_t* decoded_rgb, int decoded_w, int decoded_h,
+                                   const PreviewGrid& grid, float scale) {
   if (!decoded_rgb || decoded_w <= 0 || decoded_h <= 0 || grid.cols <= 0 || grid.rows <= 0) return {};
-  const auto [kw, kh] = kitty_preview_size(decoded_w, decoded_h, 256);
+  const auto [kw, kh] = kitty_preview_size(decoded_w, decoded_h, scale);
   if (kw <= 0 || kh <= 0) return {};
   std::vector<std::uint8_t> kitty_rgb(std::size_t(kw) * std::size_t(kh) * 3);
   downsample_rgb_box(decoded_rgb, decoded_w, decoded_h, kitty_rgb.data(), kw, kh);
@@ -156,24 +157,26 @@ std::vector<int> select_keyframe_indices(int video_t, int max_frames) {
   return out;
 }
 
-PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols, int term_rows) {
+PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols, int term_rows, float scale) {
+  const auto scaled = [scale](int cells) { return int(std::lround(cells * scale)); };
   const bool wide_term = (term_cols >= 92) && (term_rows == 0 || term_rows >= 28);
-  int max_rows = wide_term ? 20 : 15;
-  if (term_rows > 0) max_rows = std::clamp(std::min(max_rows, term_rows - 10), 12, 20);
-  int max_cols = wide_term ? 44 : 40;
+  const int min_rows = std::min(std::clamp(scaled(12), 9, 12), term_rows > 0 ? term_rows : 12);
+  int max_rows = std::max(min_rows, scaled(wide_term ? 20 : 15));
+  if (term_rows > 0) max_rows = std::clamp(term_rows - 10, min_rows, max_rows);
+  int max_cols = scaled(wide_term ? 44 : 40);
   if (term_cols > 0) {
     const int avail = term_cols - 58;
-    max_cols = (avail >= 12) ? std::min(max_cols, avail) : std::max(8, term_cols / 3);
+    max_cols = std::min(max_cols, avail >= 12 ? avail : std::max(1, term_cols / 3));
   }
-  int rows = max_rows, cols = std::min(17, max_cols);
+  int rows = max_rows, cols = std::min(scaled(17), max_cols);
   if (video_w > 0 && video_h > 0) {
     const double aspect = double(video_w) / double(video_h);
     double raw_cols = double(rows * 2) * aspect;
     if (raw_cols > double(max_cols)) {
-      rows = std::clamp(int(std::lround(double(max_cols) / (2.0 * aspect))), 12, max_rows);
+      rows = std::clamp(int(std::lround(double(max_cols) / (2.0 * aspect))), min_rows, max_rows);
       raw_cols = double(rows * 2) * aspect;
     }
-    cols = std::clamp(int(std::lround(raw_cols)), std::min(16, max_cols), max_cols);
+    cols = std::clamp(int(std::lround(raw_cols)), std::min({16, scaled(16), max_cols}), max_cols);
   }
   return {rows, cols};
 }
@@ -295,12 +298,13 @@ bool supports_kitty_graphics() {
                                  os::env_var("TMUX"), os::env_var("STY"));
 }
 
-std::pair<int, int> kitty_preview_size(int decoded_w, int decoded_h, int max_edge) {
+std::pair<int, int> kitty_preview_size(int decoded_w, int decoded_h, float scale) {
+  const int max_edge = int(std::lround(256 * scale));
   if (decoded_w <= 0 || decoded_h <= 0 || max_edge <= 0) return {0, 0};
   const int long_edge = std::max(decoded_w, decoded_h);
   if (long_edge <= max_edge) return {decoded_w, decoded_h};
-  const double scale = double(max_edge) / double(long_edge);
-  return {std::max(1, int(std::lround(decoded_w * scale))), std::max(1, int(std::lround(decoded_h * scale)))};
+  const double ratio = double(max_edge) / double(long_edge);
+  return {std::max(1, int(std::lround(decoded_w * ratio))), std::max(1, int(std::lround(decoded_h * ratio)))};
 }
 
 std::string render_kitty_image(const std::uint8_t* rgb, int w, int h, int cols, int rows) {
@@ -569,7 +573,7 @@ bool PreviewHud::has_decoded_preview() const {
   return has_decoded_rgb_;
 }
 
-PreviewHud::PreviewHud(std::string output_name) {
+PreviewHud::PreviewHud(std::string output_name, float scale) : scale_(scale) {
   snap_.output_name = output_name.empty() ? "out.mp4" : std::move(output_name);
   render_t0_ = stage_t0_ = Clock::now();
   kitty_enabled_ = supports_kitty_graphics();
@@ -621,7 +625,7 @@ void PreviewHud::clear_cal_line() {
 }
 
 void PreviewHud::reset_grid_locked(int video_w, int video_h) {
-  grid_ = fit_preview_grid(video_w, video_h, term_cols_, term_rows_);
+  grid_ = fit_preview_grid(video_w, video_h, term_cols_, term_rows_, scale_);
   ++grid_gen_;
   has_grid_ = true, has_decoded_rgb_ = false;
   decoded_preview_rgb_.clear(), kitty_apc_.clear(), preview_frames_.clear();
@@ -785,10 +789,7 @@ void PreviewHud::on_step_x0(const h3_progress_event& ev) {
     PreviewGrid g;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      if (!has_grid_) {
-        grid_ = fit_preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
-        has_grid_ = true;
-      }
+      if (!has_grid_) reset_grid_locked(ev.decoded_w, ev.decoded_h);
       g = grid_;
     }
     std::vector<std::uint8_t> sharp(std::size_t(g.px_w()) * std::size_t(g.px_h()) * 3);
@@ -859,10 +860,7 @@ void PreviewHud::on_decode_done(const h3_progress_event& ev) {
   PreviewGrid g;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!has_grid_ && ev.decoded_w > 0 && ev.decoded_h > 0) {
-      grid_ = fit_preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
-      has_grid_ = true;
-    }
+    if (!has_grid_ && ev.decoded_w > 0 && ev.decoded_h > 0) reset_grid_locked(ev.decoded_w, ev.decoded_h);
     g = grid_;
   }
   std::vector<std::uint8_t> sharp;
@@ -870,7 +868,7 @@ void PreviewHud::on_decode_done(const h3_progress_event& ev) {
   if (ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0) {
     sharp.resize(std::size_t(g.px_w()) * std::size_t(g.px_h()) * 3);
     downsample_rgb_box(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, sharp.data(), g.px_w(), g.px_h());
-    if (kitty_enabled_) apc = build_kitty_preview_apc(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, g);
+    if (kitty_enabled_) apc = build_kitty_preview_apc(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, g, scale_);
   }
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -888,10 +886,7 @@ void PreviewHud::on_done(const h3_progress_event& ev) {
   {
     std::lock_guard<std::mutex> lock(mu_);
     apply_common_locked(ev);
-    if (!has_grid_ && ev.decoded_w > 0 && ev.decoded_h > 0) {
-      grid_ = fit_preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
-      has_grid_ = true;
-    }
+    if (!has_grid_ && ev.decoded_w > 0 && ev.decoded_h > 0) reset_grid_locked(ev.decoded_w, ev.decoded_h);
     snap_.phase = HudPhase::done;
     snap_.elapsed_s = snap_.stage_elapsed_s = ev.stage_ms > 0.0 ? ev.stage_ms / 1000.0 : elapsed_sec(render_t0_);
     const std::size_t exp = std::size_t(grid_.px_w()) * std::size_t(grid_.px_h()) * 3;
@@ -911,7 +906,7 @@ void PreviewHud::on_done(const h3_progress_event& ev) {
       preview_rgb_ = preview_frames_[0];
     }
     if (kitty_enabled_ && kitty_apc_.empty() && ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0)
-      kitty_apc_ = build_kitty_preview_apc(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, grid_);
+      kitty_apc_ = build_kitty_preview_apc(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, grid_, scale_);
     write_tty(format_hud(snap_, preview_rgb_.data(), grid_.rows, grid_.cols, term_cols_, has_drawn_));
     if (kitty_enabled_ && !kitty_apc_.empty()) write_tty(std::format("\x1b[{}A\r{}\x1b[{}B\r", grid_.rows, kitty_apc_, grid_.rows));
     has_drawn_ = true;
