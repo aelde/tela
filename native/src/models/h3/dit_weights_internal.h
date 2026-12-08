@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/math.h"
-#include "core/spill_file.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "kernels/linear/calibrate_int4.h"

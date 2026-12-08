@@ -1,6 +1,5 @@
 #pragma once
 
-#include "core/spill_file.h"
 #include "models/common/fit.h"
 
 #include <cuda_fp16.h>
