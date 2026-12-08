@@ -240,6 +240,7 @@ struct CodecPaths {
   std::optional<std::size_t> vram_budget;
   std::optional<bool> is_preload_codecs;
   std::filesystem::path spill_dir;
+  std::filesystem::path prompt_dir;
 };
 
 enum class Stage : std::uint8_t { video_dec, image_dec, audio_dec };
@@ -297,7 +298,7 @@ class Codecs {
   void finish_encode();
   void finish_decode();
   Prompt encode_prompt(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
-                       bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
+                       bool use_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
                        std::string_view picture_label = "<Picture %d>: ",
                        const KeyframeInputs* keyframes = nullptr, int window_index = -1);
   std::vector<Sheet> encode_sheets(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);

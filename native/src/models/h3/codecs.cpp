@@ -10,6 +10,7 @@
 #include "models/h3/audio_vae.h"
 #include "models/h3/image_vae.h"
 #include "models/h3/prompt_format.h"
+#include "models/h3/prompt_store.h"
 #include "models/h3/video_vae.h"
 
 #include <algorithm>
@@ -165,6 +166,7 @@ const char* vae_dec_label(vae::DecodePrecision prec) {
 struct Codecs::Impl {
   CodecPaths paths;
   fs::path tokenizer_dir;
+  mutable std::atomic<bool> is_prompt_skip_logged{false};
   std::atomic<std::size_t> vram_budget{0};
   std::atomic<bool> is_preload_codecs{false};
   std::atomic<int> encode_overlap_count{0};
@@ -266,6 +268,25 @@ struct Codecs::Impl {
     log("image_vae", std::format("loaded MiniMaxH3ImageVAE file={} layers={} dim={} heads=16",
                                  paths.image_vae.filename().string(), dec->num_layers(), dec->dim()));
     return dec;
+  }
+
+  std::optional<prompt_store::Key> prompt_key(bool use_cache, std::span<const text_encoder::Picture> sheets,
+                                              const text_encoder::Clip& clip, std::string_view picture_label) const {
+    if (!use_cache || paths.prompt_dir.empty()) return std::nullopt;
+    return prompt_store::key({paths.text_encoder, tokenizer_dir, paths.text_precision}, sheets, clip, picture_label);
+  }
+
+  std::optional<Prompt> load_prompt(const std::optional<prompt_store::Key>& key) const {
+    if (!key) return std::nullopt;
+    std::optional<Prompt> hit = prompt_store::load(paths.prompt_dir, *key);
+    log("text_encoder", std::string("prompt_store=") + (hit ? "hit" : "miss"));
+    return hit;
+  }
+
+  void save_prompt(const std::optional<prompt_store::Key>& key, const Prompt& prompt) const {
+    if (!key || prompt_store::save(paths.prompt_dir, *key, prompt)) return;
+    if (!is_prompt_skip_logged.exchange(true, std::memory_order_acq_rel))
+      log("[tela:perf]", "event=prompt_store_skip reason=write_failed impact=reencode_next_run");
   }
 
   bool has_resident_text() const noexcept {
@@ -560,7 +581,7 @@ GazeSet Codecs::gaze(const h3_inputs& in, const Geometry& g, const CodecOpsdSett
 }
 
 Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream,
-                             bool use_prefix_cache, const GazeSet* gazes, bool capture_saliency,
+                             bool use_cache, const GazeSet* gazes, bool capture_saliency,
                              std::string_view picture_label, const KeyframeInputs* keyframes, int window_index) {
 
   const bool overlapped = impl_->encode_overlap_count.load(std::memory_order_acquire) > 0;
@@ -581,11 +602,15 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     const int prompt_frames = g.guides.empty() ? g.frames : g.guides[0].frames;
     clip.prefix_segments = remake_prefix_segments(prompt_frames, pic_indices, include_video);
     log("text_encoder", "mode=remake_text_only");
+    const std::optional<prompt_store::Key> key = impl_->prompt_key(use_cache, {}, clip, picture_label);
+    if (std::optional<Prompt> hit = impl_->load_prompt(key)) return std::move(*hit);
     text_encoder::Encoder& enc = impl_->ensure_text();
     text_encoder::Batch batch =
         model::prompt_format::encode(enc, std::span<const text_encoder::Picture>{}, std::span(&clip, 1), std::nullopt,
                                      run_stream, false, picture_label);
-    return Prompt{std::move(batch.prompts[0].states), std::move(batch.prompts[0].tags)};
+    Prompt out{std::move(batch.prompts[0].states), std::move(batch.prompts[0].tags)};
+    impl_->save_prompt(key, out);
+    return out;
   }
   std::vector<Impl::PrefixSheet> fitted;
   fitted.reserve(pics.size() + (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
@@ -664,7 +689,16 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     }
   }
 
-  const bool is_prefix_hit = use_prefix_cache && impl_->prefix && impl_->prefix_sheets == fitted && impl_->prefix_vkeep == cur_vkeep && impl_->prefix_picture_label == picture_label;
+  std::vector<text_encoder::Picture> sheet_pics;
+  sheet_pics.reserve(fitted.size());
+  for (std::size_t i = 0; i < fitted.size(); ++i)
+    sheet_pics.push_back({fitted[i].rgb.data(), fitted[i].height, fitted[i].width,
+                          gazes ? cur_vkeep[i] : std::vector<std::uint8_t>{}, fitted[i].label_index});
+
+  const std::optional<prompt_store::Key> key = impl_->prompt_key(use_cache, sheet_pics, clip, picture_label);
+  if (std::optional<Prompt> hit = impl_->load_prompt(key)) return std::move(*hit);
+
+  const bool is_prefix_hit = use_cache && impl_->prefix && impl_->prefix_sheets == fitted && impl_->prefix_vkeep == cur_vkeep && impl_->prefix_picture_label == picture_label;
   std::optional<text_encoder::Prefix> cached;
   if (is_prefix_hit) {
     cached = std::move(*impl_->prefix);
@@ -672,16 +706,10 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
   }
   log("text_encoder", std::string("prefix=") + (is_prefix_hit ? "hit" : "miss"));
 
-  std::vector<text_encoder::Picture> sheet_pics;
-  sheet_pics.reserve(fitted.size());
-  for (std::size_t i = 0; i < fitted.size(); ++i)
-    sheet_pics.push_back({fitted[i].rgb.data(), fitted[i].height, fitted[i].width,
-                          gazes ? cur_vkeep[i] : std::vector<std::uint8_t>{}, fitted[i].label_index});
-
   text_encoder::Encoder& enc = impl_->ensure_text();
   text_encoder::Batch batch = model::prompt_format::encode(enc, sheet_pics, std::span(&clip, 1), std::move(cached),
-                                                           run_stream, use_prefix_cache, picture_label);
-  if (use_prefix_cache && !batch.prefix.kv.empty()) {
+                                                           run_stream, use_cache, picture_label);
+  if (use_cache && !batch.prefix.kv.empty()) {
     impl_->prefix = std::move(batch.prefix);
     impl_->prefix_sheets = std::move(fitted);
     impl_->prefix_vkeep = std::move(cur_vkeep);
@@ -699,6 +727,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     out.sheet_vision_count = batch.prompts[0].sheet_vision_count;
     out.guide_blocks = (clip.videos.size() == 1) ? int((clip.videos[0].frames.size() + 1) / 2) : 0;
   }
+  impl_->save_prompt(key, out);
   return out;
 }
 

@@ -300,6 +300,7 @@ add_library(h3_h3_pipeline STATIC
   src/models/h3/codecs.cpp
   src/models/h3/codecopsd.cpp
   src/models/h3/prompt_format.cpp
+  src/models/h3/prompt_store.cpp
   src/models/h3/refmod_build.cpp
   src/models/h3/pipeline.cpp
   src/models/h3/pipeline/encode.cpp
@@ -518,6 +519,7 @@ if(H3_TESTS)
   target_sources(test_engine_output_name PRIVATE apps/tela/render_spec.cpp)
   h3_add_test(cpu engine_pack tests/cpu/engine_pack.cpp h3_engine)
   h3_add_test(cpu engine_preview tests/cpu/engine_preview.cpp h3_engine)
+  h3_add_test(cpu engine_prompt_store tests/cpu/engine_prompt_store.cpp h3_engine)
   target_sources(test_engine_preview PRIVATE apps/tela/preview.cpp)
   h3_add_test(cpu engine_registry tests/cpu/engine_registry.cpp h3_engine)
   h3_add_test(cpu engine_request tests/cpu/engine_request.cpp h3_engine)

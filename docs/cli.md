@@ -749,6 +749,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--ref-cache <mode>` | `off` | [DnA](https://arxiv.org/abs/2612.06310) source-KV caching ([project page](https://cornell-vailab.github.io/DnA/)): `off`, `auto` (enables at `>= 35%` reusable ref tokens), `dna` (`{0}` for `<= 8` steps, `{0, steps/2}` for `> 8` steps), or `dna:<steps>` such as `dna:0,3`; stacks with Spark-H3 |
 | `--step-cache <mode>` | `off` | Opt-in step caching: `off`, `reuse`, `tea`, or `taylor`; use `--step-cache-thresh 0.30` for 25-step Euler |
 | `--vram-budget <tier>` | `auto` | Hard VRAM cap: `auto`, or `<amount>mb`/`<amount>mib` (MiB) or `<amount>gb`/`<amount>gib` (GiB) such as `6gb`, `8gb`, `12gb`, `16gb`, `7230mb`, up to `1024 GiB` |
+| `--encode-cache <on\|off>` | `on` | Reuse encodings across renders: prompt, reference, guide and audio encodings stay in memory within one process, and Qwen3-VL prompt encodings are stored in `$TELA_CACHE/prompts/` (1 GiB, least recently used evicted first), so a repeated prompt skips loading the text encoder |
 | `--gpu-limit <10..100[%]\|off\|auto>` | `100` (or `$TELA_GPU_LIMIT`) | Closed-loop GPU duty-cycle pacing for quieter or thermally constrained workstations |
 | `--qkv-chunk <mode>` | `auto` | Chunked QKV single-pass producer: `auto` uses `4096` above `32,768` tokens and `off` on short clips, or pass `off` or an explicit multiple of 64 |
 | `--window-frames <N>` | `0` | Temporal context window length such as `141`; `0` runs single-pass whenever VRAM allows |
@@ -771,7 +772,7 @@ Explicit CLI flags override environment variables.
 |---|---|---|
 | `TELA_MODELS` | `~/.tela/models` | Primary model root and default write target (`refmods/`). Bare filenames search here first. Overridden by `--models`. |
 | `COMFYUI_MODELS` | `~/ComfyUI/models` (plus `%USERPROFILE%\Documents\ComfyUI\models` on Windows) | Optional read-only fallback root for ComfyUI weights. Accepts a `models/` folder, a ComfyUI root, or a Windows Portable root; set `off` or `none` to disable. Ignored when `--models` is passed. |
-| `TELA_CACHE` | `~/.cache/h3`, fallback `<tmp>/h3` | Cache root for auto-calibrated DiT weights in `w4a4/` and `nvfp4/`, and packed W4A16 text encoder weights in `text-w4a16/`. |
+| `TELA_CACHE` | `~/.cache/h3`, fallback `<tmp>/h3` | Cache root for auto-calibrated DiT weights in `w4a4/` and `nvfp4/`, packed W4A16 text encoder weights in `text-w4a16/`, and Qwen3-VL prompt encodings in `prompts/`. |
 | `TELA_OUTPUT_DIR` | `~/tela-output` | Output folder used when `-o` is omitted on `tela render`. |
 | `TELA_OUTPUT_NAME` | `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` | Default ComfyUI-style filename template when `-o` is omitted or a directory. Overridden by `--name`. |
 | `TELA_OVERWRITE` | `0` | Set `1` to overwrite explicit `-o <file>` targets instead of auto-bumping (`file_00001.ext`). |
