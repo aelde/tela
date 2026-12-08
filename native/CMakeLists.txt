@@ -164,6 +164,13 @@ add_library(h3_nn STATIC
 target_link_libraries(h3_nn PUBLIC h3_kernels h3_lora)
 h3_apply_warnings(h3_nn)
 
+add_library(h3_vram STATIC
+  src/models/common/vram.cpp
+)
+target_include_directories(h3_vram PUBLIC src)
+target_link_libraries(h3_vram PUBLIC CUDA::cudart)
+h3_apply_warnings(h3_vram)
+
 add_library(h3_common STATIC
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
@@ -174,9 +181,8 @@ add_library(h3_common STATIC
   src/models/common/fit.cpp
   src/models/common/tile.cpp
   src/models/common/resample.cpp
-  src/models/common/vram.cpp
 )
-target_link_libraries(h3_common PUBLIC h3_nn h3_gpu h3_plan)
+target_link_libraries(h3_common PUBLIC h3_vram h3_nn h3_gpu h3_plan)
 target_include_directories(h3_common SYSTEM PRIVATE third_party)
 target_compile_definitions(h3_common PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 h3_apply_warnings(h3_common)
@@ -506,7 +512,9 @@ if(H3_TESTS)
   h3_add_test(cpu vae_fit tests/cpu/vae_fit.cpp h3_video_vae)
   h3_add_test(cpu vae_image tests/cpu/vae_image.cpp h3_video_vae h3_engine)
   h3_add_test(cpu vae_seam tests/cpu/vae_seam.cpp h3_video_vae)
-  h3_add_test(cpu vram_pick tests/cpu/vram_pick.cpp h3_common)
+  h3_add_test(cpu vram_pick tests/cpu/vram_pick.cpp h3_vram)
+  h3_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/spill_file.cpp h3_core)
+  h3_add_test(cpu os_cgroup_mem_info tests/cpu/os_cgroup_mem_info.cpp h3_core)
 
   h3_add_test(l0 basis_head tests/l0/basis_head.cu h3_dit)
   h3_add_test(l0 core_heap tests/l0/core_heap.cu h3_core)
@@ -544,6 +552,7 @@ if(H3_TESTS)
   h3_add_test(l0 text_encoder_kernels tests/l0/text_encoder_kernels.cpp h3_qwen3vl)
   h3_add_test(l0 vae_dec_attn tests/l0/vae_dec_attn.cpp h3_video_vae)
   h3_add_test(l0 head_group_attn tests/l0/head_group_attn.cu h3_kernels h3_nn h3_lora h3_plan)
+  h3_add_test(l0 heap_fold_spill_under_cgroup tests/l0/heap_fold_spill_under_cgroup.cu h3_core)
 
   h3_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp h3_audio_vae)
   h3_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp h3_audio_vae)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/pinned_uploader.h"
+#include "core/spill_file.h"
 
 #include <cuda_runtime.h>
 
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace h3 {
@@ -35,6 +37,12 @@ class Heap {
   void* reserve_slice(std::size_t bytes, std::size_t align = 256);
   void* alloc_unmapped(std::size_t bytes, std::size_t align = 256, std::shared_ptr<const os::MappedFile> file = {},
                        std::size_t file_offset = 0);
+  void set_spill_session(std::shared_ptr<SpillSession> session) noexcept { spill_session_ = std::move(session); }
+  std::shared_ptr<SpillSession> spill_session() const noexcept { return spill_session_; }
+  void borrow_range(std::size_t offset, std::size_t bytes, std::shared_ptr<const os::MappedFile> file,
+                    std::size_t file_offset);
+  void spill_device_range(std::size_t offset, std::size_t bytes, const void* src_dev, std::string_view tag,
+                          cudaStream_t stream);
   std::vector<Copy> host_copies(std::size_t offset, std::size_t bytes) const;
   std::size_t borrowed_bytes() const noexcept;
   PinnedUploader* stream_uploader() const noexcept { return uploader_.get(); }
@@ -70,6 +78,7 @@ class Heap {
     std::shared_ptr<const os::MappedFile> file;
     std::size_t file_offset;
   };
+  std::shared_ptr<SpillSession> spill_session_;
   std::vector<Borrowed> borrowed_;
   std::unique_ptr<PinnedUploader> uploader_;
   std::vector<Copy> sources(std::size_t offset, std::size_t bytes) const;

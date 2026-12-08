@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <span>
 
-namespace h3::vram {
+namespace vram {
 
 constexpr std::size_t k_ctx_overhead_bytes = std::size_t(450) << 20;
 constexpr std::size_t k_min_safety_bytes = std::size_t(128) << 20;

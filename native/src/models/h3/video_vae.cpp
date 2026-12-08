@@ -9,6 +9,8 @@
 #include "core/cuda_raii.h"
 #include "core/duty.h"
 #include "core/math.h"
+#include "core/os.h"
+#include "core/parse.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
@@ -774,6 +776,8 @@ struct Decoder::Impl {
   std::size_t vram_budget_bytes = 0;
   std::size_t static_bytes = static_weights_bytes(), slot_bytes = 0, layers_base_off_bytes = 0;
   std::array<float, k_latent_channels> latents_mean{}, latents_std{};
+  std::shared_ptr<SpillSession> spill_session;
+  std::vector<SpillRange> spilled_layers;
   std::unique_ptr<Pinned> pinned;
   mutable std::unique_ptr<Pinned> pinned_io;
   mutable PinnedUploader uploader;
@@ -784,7 +788,7 @@ struct Decoder::Impl {
   void ensure_gpu_ready(bool resident) const {
     const std::size_t headroom = os::host_pin_headroom_bytes();
     if (!pinned_io) pinned_io = try_pin(k_pinned_io_bytes, headroom);
-    if (!resident && pinned && !pinned->is_pinned()) {
+    if (!resident && spilled_layers.empty() && pinned && !pinned->is_pinned()) {
       (void)pinned->pin(layers_base_off_bytes, std::size_t(k_dec_layers) * slot_bytes, headroom, "vae_dec_pin");
     }
   }
@@ -810,11 +814,18 @@ struct Decoder::Impl {
     start_ev = gpu::Event::create();
     start_ev.record(stream);
     start_ev.wait_on(copy_stream);
-    const std::byte* host_layers = pinned->data() + layers_base_off_bytes;
     for (int l = 0; l < k_dec_layers; ++l) {
       layer_ready[l] = gpu::Event::create();
-      uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes,
-                      host_layers + std::size_t(l) * slot_bytes, slot_bytes, copy_stream);
+      if (!spilled_layers.empty()) {
+        const SpillRange& r = spilled_layers[std::size_t(l)];
+        uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes,
+                        ByteSource{r.file->data() + r.file_offset, slot_bytes, r.file.get(), r.file_offset},
+                        copy_stream);
+      } else {
+        const std::byte* host_layers = pinned->data() + layers_base_off_bytes;
+        uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes,
+                        host_layers + std::size_t(l) * slot_bytes, slot_bytes, copy_stream);
+      }
       layer_ready[l].record(copy_stream);
     }
   }
@@ -903,16 +914,39 @@ struct Decoder::Impl {
     emit_chunk_temporal(c, st, ch, bb.canvas.data, part0_len, part1_len);
   }
 
+  Pieces make_layer_pieces(int passes) const {
+    if (spilled_layers.empty()) {
+      return Pieces::uniform(pinned->data() + layers_base_off_bytes, slot_bytes, k_dec_layers, passes);
+    }
+    Pieces p;
+    p.slot_bytes = slot_bytes;
+    p.copies.reserve(std::size_t(passes) * std::size_t(k_dec_layers));
+    for (int pass = 0; pass < passes; ++pass)
+      for (const SpillRange& r : spilled_layers)
+        p.copies.push_back({Copy{r.file->data() + r.file_offset, 0, slot_bytes, r.file.get()}});
+    return p;
+  }
+
   bool populate_host(const std::filesystem::path& checkpoint, DecodePrecision prec,
-                     const std::atomic<bool>* cancel) {
+                     const std::atomic<bool>* cancel, std::shared_ptr<SpillSession> spill,
+                     const std::filesystem::path& spill_dir) {
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_acquire); };
     if (cancelled()) return false;
     precision = prec;
     const bool is_int4 = (precision == DecodePrecision::int4);
     slot_bytes = layer_slot_bytes(is_int4);
     layers_base_off_bytes = round_up(static_bytes, std::size_t(256));
-    const std::size_t total_bytes = layers_base_off_bytes + std::size_t(k_dec_layers) * slot_bytes;
+    const std::size_t layers_bytes = std::size_t(k_dec_layers) * slot_bytes;
+    const bool spill_layers = os::MappedFile::prefers_file_backed_tail(layers_bytes);
+    const std::size_t total_bytes = spill_layers ? static_bytes : (layers_base_off_bytes + layers_bytes);
     pinned = Pinned::unpinned(total_bytes);
+    std::vector<std::byte> layer_stage;
+    if (spill_layers) {
+      spill_session = spill ? std::move(spill)
+                            : std::make_shared<SpillSession>(spill_dir.empty() ? parse::default_spill_dir() : spill_dir, layers_bytes);
+      layer_stage.resize(slot_bytes);
+      spilled_layers.reserve(k_dec_layers);
+    }
 
     const Safetensors st(checkpoint);
     std::vector<HostCopy> batch;
@@ -951,7 +985,10 @@ struct Decoder::Impl {
       queue_or_convert(st, p + ".scale1", {k_dec_dim}, sw.scale1 + std::size_t(l) * k_dec_dim, batch);
       queue_or_convert(st, p + ".scale2", {k_dec_dim}, sw.scale2 + std::size_t(l) * k_dec_dim, batch);
 
-      Bump lb = Bump::over(pinned->data() + layers_base_off_bytes + std::size_t(l) * slot_bytes, slot_bytes);
+      std::byte* layer_dst = spill_layers ? layer_stage.data()
+                                          : (pinned->data() + layers_base_off_bytes + std::size_t(l) * slot_bytes);
+      if (spill_layers) std::memset(layer_dst, 0, slot_bytes);
+      Bump lb = Bump::over(layer_dst, slot_bytes);
       const Layer lw = carve_layer(lb, is_int4);
       auto load_lin = [&](const char* sub, const nn::Linear& lin) {
         const linear::Weight& w = lin.w;
@@ -971,9 +1008,12 @@ struct Decoder::Impl {
       load_lin(".attn.to_out", lw.out);
       load_lin(".ff.w1", lw.w1);
       load_lin(".ff.w2", lw.w2);
-      if (!batch.empty() && ((l + 1) % 4 == 0 || l + 1 == k_dec_layers)) {
+      if (!batch.empty() && (spill_layers || (l + 1) % 4 == 0 || l + 1 == k_dec_layers)) {
         uploader.read_host_batch(batch);
         batch.clear();
+      }
+      if (spill_layers) {
+        spilled_layers.push_back(spill_session->write_host("vae_dec_l" + std::to_string(l), layer_stage.data(), slot_bytes));
       }
     }
     return !cancelled();
@@ -983,11 +1023,12 @@ struct Decoder::Impl {
 Decoder::Decoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 std::unique_ptr<Decoder> Decoder::load(const std::filesystem::path& checkpoint, DecodePrecision precision, int threads,
-                                       const std::atomic<bool>* cancel) {
+                                       const std::atomic<bool>* cancel, std::shared_ptr<SpillSession> spill,
+                                       const std::filesystem::path& spill_dir) {
   if (cancel && precision == DecodePrecision::int4)
     throw std::invalid_argument("vae::Decoder::load: int4 conversion requires GPU");
   auto impl = std::make_unique<Impl>(threads > 0 ? threads : PinnedUploader::k_default_threads);
-  if (!impl->populate_host(checkpoint, precision, cancel)) return nullptr;
+  if (!impl->populate_host(checkpoint, precision, cancel, std::move(spill), spill_dir)) return nullptr;
   return std::unique_ptr<Decoder>(new Decoder(std::move(impl)));
 }
 
@@ -1045,8 +1086,17 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
 
   impl_->uploader.upload(pers.dev_static, impl_->pinned->data(), impl_->static_bytes, stream);
   if (resident) {
-    impl_->uploader.upload(pers.dev_layers, impl_->pinned->data() + impl_->layers_base_off_bytes,
-                           std::size_t(k_dec_layers) * impl_->slot_bytes, stream);
+    if (!impl_->spilled_layers.empty()) {
+      for (int l = 0; l < k_dec_layers; ++l) {
+        const SpillRange& r = impl_->spilled_layers[std::size_t(l)];
+        impl_->uploader.upload(pers.dev_layers + std::size_t(l) * impl_->slot_bytes,
+                               ByteSource{r.file->data() + r.file_offset, impl_->slot_bytes, r.file.get(), r.file_offset},
+                               stream);
+      }
+    } else {
+      impl_->uploader.upload(pers.dev_layers, impl_->pinned->data() + impl_->layers_base_off_bytes,
+                             std::size_t(k_dec_layers) * impl_->slot_bytes, stream);
+    }
   }
   const std::size_t z_bytes = std::size_t(k_latent_channels) * t * h * w * sizeof(float);
   impl_->uploader.upload(pers.dev_z, post_quant_z, z_bytes, stream);
@@ -1054,9 +1104,8 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
   Pieces ring_pieces;
   std::unique_ptr<Ring> ring;
   if (!resident) {
-    ring_pieces = Pieces::uniform(impl_->pinned->data() + impl_->layers_base_off_bytes, impl_->slot_bytes,
-                                  k_dec_layers, 1);
-    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream);
+    ring_pieces = impl_->make_layer_pieces(1);
+    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
   }
   DecodeTap tap;
   run_vit_batch(c, ring.get(), nullptr, impl_->precision, 0, pers, impl_->static_bytes, impl_->slot_bytes, 1, 1, 1, t, h,
@@ -1094,9 +1143,8 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   impl_->upload_decode_inputs(p, pers, resident, copy_stream, start_ev, layer_ready, stream);
 
   if (!resident) {
-    ring_pieces = Pieces::uniform(impl_->pinned->data() + impl_->layers_base_off_bytes, impl_->slot_bytes,
-                                  k_dec_layers, p.num_chunks * p.tile_groups);
-    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream);
+    ring_pieces = impl_->make_layer_pieces(p.num_chunks * p.tile_groups);
+    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
   }
   D2hStager stager(impl_->pinned_io->data());
   DecodeChunkState state{.p = p, .pers = pers, .ring = ring.get(),

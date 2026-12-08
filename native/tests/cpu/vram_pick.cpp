@@ -8,7 +8,6 @@
 namespace {
 
 using check::require;
-namespace vram = h3::vram;
 
 constexpr std::size_t MiB = std::size_t(1) << 20;
 constexpr std::size_t GiB = std::size_t(1) << 30;

@@ -73,15 +73,26 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
   const Format stored = check_linear(l, linear);
   const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
   const bool is_copy = !is_patched && stored == target;
-  if (l.block_host_direct && is_copy && target == Format::bf16 && l.checkpoint_owner &&
-      os::MappedFile::prefers_file_backed_tail()) {
+  if (l.block_host_direct && is_copy && (target == Format::bf16 || target == Format::int8) && l.checkpoint_owner &&
+      os::MappedFile::prefers_file_backed_tail(l.total_logical_bytes)) {
     const ResolvedTensor res = resolve_tensor(l, strip_diffusion_prefix(linear.key) + ".weight", false);
     const TensorView& codes = res.file->at(res.name);
-    if (res.file == l.checkpoint_owner.get() && !res.swap_row_halves && codes.dtype == Dtype::bf16) {
-      const ByteSource src = res.file->slice(codes);
-      if (src.file) {
-        void* va = l.alloc(codes.bytes, 256, {l.checkpoint_owner, src.file}, src.offset_bytes);
-        return wrap_weight(va, target, linear.rows, linear.cols);
+    if (res.file == l.checkpoint_owner.get() && !res.swap_row_halves) {
+      if (target == Format::bf16 && codes.dtype == Dtype::bf16) {
+        const ByteSource src = res.file->slice(codes);
+        if (src.file) {
+          void* va = l.alloc(codes.bytes, 256, {l.checkpoint_owner, src.file}, src.offset_bytes);
+          return wrap_weight(va, target, linear.rows, linear.cols);
+        }
+      } else if (target == Format::int8 && codes.dtype == Dtype::i8) {
+        const TensorView& sc = res.file->at(res.name + "_scale");
+        const ByteSource c_src = res.file->slice(codes);
+        const ByteSource s_src = res.file->slice(sc);
+        if (c_src.file && s_src.file && sc.dtype == Dtype::f32) {
+          void* c_va = l.alloc(codes.bytes, 256, {l.checkpoint_owner, c_src.file}, c_src.offset_bytes);
+          void* s_va = l.alloc(sc.bytes, 256, {l.checkpoint_owner, s_src.file}, s_src.offset_bytes);
+          return wrap_weight(c_va, static_cast<float*>(s_va), target, linear.rows, linear.cols);
+        }
       }
     }
   }
@@ -354,6 +365,11 @@ linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
   return {.codes = bytes, .scale = scales ? reinterpret_cast<float*>(bytes + codes) : nullptr, .rows = rows, .cols = cols};
 }
 
+linear::Weight wrap_weight(void* codes, float* scale, Format format, int rows, int cols) {
+  const std::size_t scales = linear::weight_bytes(format, rows, 0);
+  return {.codes = codes, .scale = scales ? scale : nullptr, .rows = rows, .cols = cols};
+}
+
 Format check_linear(const Load& l, const lora::Linear& linear) {
   const std::string rel = strip_diffusion_prefix(linear.key);
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight", false);
@@ -465,29 +481,41 @@ void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
     l.block_host_direct = false;
     l.block_host_copies = nullptr;
   } else if (l.block_stage) {
-    std::byte* host_blk = model.heap.host_mut_at(w.block_offset[i]);
-    if (l.block_d2h_ranges) {
-      for (const auto& [off, len] : *l.block_d2h_ranges) {
-        if (len == 0) continue;
-        if (l.uploader && len >= (std::size_t(4) << 20)) l.uploader->download(host_blk + off, stage_buf + off, len, l.stream);
-        else CUDA_CHECK(cudaMemcpyAsync(host_blk + off, stage_buf + off, len, cudaMemcpyDeviceToHost, l.stream));
-      }
-      l.block_d2h_ranges->clear();
-      if (l.block_host_copies && !l.block_host_copies->empty()) {
-        try {
-          read_host_batch(l, *l.block_host_copies);
-        } catch (...) {
-          gpu::drain_teardown(l.stream);
-          throw;
+    if (l.block_spill && (!l.block_host_copies || l.block_host_copies->empty())) {
+      if (l.block_d2h_ranges) {
+        for (const auto& [off, len] : *l.block_d2h_ranges) {
+          if (len > 0)
+            model.heap.spill_device_range(w.block_offset[i] + off, len, stage_buf + off, "dit_qscale", l.stream);
         }
-        l.block_host_copies->clear();
+        l.block_d2h_ranges->clear();
+      } else {
+        model.heap.spill_device_range(w.block_offset[i], w.block_bytes[i], stage_buf, "dit_blk", l.stream);
       }
-    } else if (l.uploader && w.block_bytes[i] >= (std::size_t(4) << 20)) {
-      l.uploader->download(host_blk, stage_buf, w.block_bytes[i], l.stream);
     } else {
-      CUDA_CHECK(cudaMemcpyAsync(host_blk, stage_buf, w.block_bytes[i], cudaMemcpyDeviceToHost, l.stream));
+      std::byte* host_blk = model.heap.host_mut_at(w.block_offset[i]);
+      if (l.block_d2h_ranges) {
+        for (const auto& [off, len] : *l.block_d2h_ranges) {
+          if (len == 0) continue;
+          if (l.uploader && len >= (std::size_t(4) << 20)) l.uploader->download(host_blk + off, stage_buf + off, len, l.stream);
+          else CUDA_CHECK(cudaMemcpyAsync(host_blk + off, stage_buf + off, len, cudaMemcpyDeviceToHost, l.stream));
+        }
+        l.block_d2h_ranges->clear();
+        if (l.block_host_copies && !l.block_host_copies->empty()) {
+          try {
+            read_host_batch(l, *l.block_host_copies);
+          } catch (...) {
+            gpu::drain_teardown(l.stream);
+            throw;
+          }
+          l.block_host_copies->clear();
+        }
+      } else if (l.uploader && w.block_bytes[i] >= (std::size_t(4) << 20)) {
+        l.uploader->download(host_blk, stage_buf, w.block_bytes[i], l.stream);
+      } else {
+        CUDA_CHECK(cudaMemcpyAsync(host_blk, stage_buf, w.block_bytes[i], cudaMemcpyDeviceToHost, l.stream));
+      }
+      gpu::sync_download(l.stream);
     }
-    gpu::sync_download(l.stream);
     w.blocks[i] = rebase_block(w.blocks[i], reinterpret_cast<std::uintptr_t>(stage_buf),
                                model.heap.base_address() + w.block_offset[i]);
     l.block_stage = nullptr;
@@ -791,6 +819,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
       detail::make_load(checkpoint, file, stack, model.heap, stream, w4a4.adapter_overlay, overlay_owner, &uploader);
   if (model.graph_cache) model.graph_cache->clear();
   l.checkpoint_owner = std::move(owner);
+  l.spill_dir = w4a4.spill_dir;
   model.stream_pieces = {};
   model.heap.reset();
   model.refiner_pinned.reset();
@@ -855,7 +884,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   const bool drop_page_cache =
       mem.total_bytes > 0 &&
       (mem.total_bytes < (std::size_t(48) << 30) || mem.effective_available_bytes() < file.total_bytes() + (std::size_t(16) << 30));
-  if (model.heap.borrowed_bytes() == 0 && drop_page_cache) {
+  if (drop_page_cache) {
     file.advise_dontneed();
     os::trim_working_set(std::size_t(256) << 20);
   }

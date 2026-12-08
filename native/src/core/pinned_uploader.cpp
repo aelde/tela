@@ -222,9 +222,11 @@ void PinnedUploader::upload_streamed(void* dst_dev, const Copy& copy, cudaStream
   auto* dst = static_cast<std::byte*>(dst_dev);
   auto* bounce = ensure_host_bounce();
   for (std::size_t off = 0; off < copy.bytes;) {
-    const auto chunk = std::min(k_host_bounce_bytes, copy.bytes - off);
-    run_cached(bounce, copy.file, *offset + off, chunk);
-    CUDA_CHECK(cudaMemcpyAsync(dst + off, bounce, chunk, cudaMemcpyHostToDevice, stream));
+    const std::size_t chunk = std::min(k_host_bounce_bytes, copy.bytes - off);
+    const std::size_t file_off = *offset + off;
+    const FilePlan plan = plan_read(copy.file, file_off, chunk);
+    const std::size_t base_off = fill_from_file(bounce, copy.file, file_off, chunk, plan);
+    CUDA_CHECK(cudaMemcpyAsync(dst + off, bounce + (file_off - base_off), chunk, cudaMemcpyHostToDevice, stream));
     gpu::sync_setup(stream);
     off += chunk;
   }
@@ -235,9 +237,16 @@ void PinnedUploader::upload_staged(void* dst_dev, const ByteSource& src, cudaStr
   for (std::size_t off = 0; off < src.bytes;) {
     const std::size_t chunk = std::min(slot_bytes_, src.bytes - off);
     std::byte* slot_buf = acquire_slot();
-    if (src.file) run_cached(slot_buf, src.file, src.offset_bytes + off, chunk);
-    else run_copy(slot_buf, src.data + off, chunk);
-    CUDA_CHECK(cudaMemcpyAsync(dst + off, slot_buf, chunk, cudaMemcpyHostToDevice, stream));
+    std::size_t delta = 0;
+    if (src.file) {
+      const std::size_t file_off = src.offset_bytes + off;
+      const FilePlan plan = plan_read(src.file, file_off, chunk);
+      const std::size_t base_off = fill_from_file(slot_buf, src.file, file_off, chunk, plan);
+      delta = file_off - base_off;
+    } else {
+      run_copy(slot_buf, src.data + off, chunk);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(dst + off, slot_buf + delta, chunk, cudaMemcpyHostToDevice, stream));
     submit_slot(stream);
     off += chunk;
   }

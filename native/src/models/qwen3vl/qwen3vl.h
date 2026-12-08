@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/ring.h"
+#include "core/spill_file.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
 
@@ -112,9 +113,13 @@ struct OpenOptions {
   std::size_t vram_budget_bytes = 0;
   std::span<const std::pair<std::string_view, std::int32_t>> added_tokens = {};
   std::array<int, 2> saliency_layers = {24, 40};
+  std::filesystem::path spill_dir;
+  std::shared_ptr<SpillSession> spill_session;
 };
 
 struct Host {
+  std::shared_ptr<SpillSession> spill_session;
+  std::vector<std::shared_ptr<const os::MappedFile>> mapped_files;
   std::unique_ptr<Pinned> region;
   Pieces pieces;
   WeightPrecision precision = WeightPrecision::int8;
@@ -206,10 +211,11 @@ bool is_bf16_checkpoint(const Safetensors& checkpoint);
 Host load(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true);
 Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true);
 Host load_w4(const Safetensors& checkpoint, const Config& cfg, const std::filesystem::path& checkpoint_path = {},
-             bool load_vision = true);
+             bool load_vision = true, std::shared_ptr<SpillSession> spill = {}, const std::filesystem::path& spill_dir = {});
 Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true);
 Host load_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision = WeightPrecision::nvfp4,
-                bool load_vision = true, bool allow_pin = true);
+                bool load_vision = true, bool allow_pin = true, std::shared_ptr<SpillSession> spill = {},
+                const std::filesystem::path& spill_dir = {});
 void export_w4a8(const std::filesystem::path& checkpoint, const std::filesystem::path& out_path, cudaStream_t stream,
                  const W4A8ExportOptions& opts = {});
 void export_nvfp4(const std::filesystem::path& checkpoint, const std::filesystem::path& out_path, cudaStream_t stream,

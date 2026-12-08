@@ -270,7 +270,7 @@ std::vector<LayerPayload> inspect_layers(QuantConfig& cfg, const Safetensors& fi
 linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const QuantConfig& cfg,
                             const quant::LinearSpec& sp, const LayerPayload& p, const StagingBufs& stage, void* out_mem,
                             std::vector<HostCopy>* host_copies = nullptr, std::byte* host_blk = nullptr,
-                            std::uintptr_t stage_base = 0) {
+                            std::uintptr_t stage_base = 0, bool borrow_codes = false) {
   auto slice = [&](std::span<const std::byte> span) {
     return src_file ? src_file->slice(span.data(), span.size())
                     : ByteSource{span.data(), span.size(), nullptr, 0};
@@ -278,6 +278,7 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
   std::vector<DevCopy> batch;
   batch.reserve(6);
   auto enqueue_codes = [&](void* dst_codes) {
+    if (borrow_codes) return;
     if (host_copies && host_blk) {
       const std::size_t codes_intra = reinterpret_cast<std::uintptr_t>(dst_codes) - stage_base;
       host_copies->push_back({host_blk + codes_intra, slice(p.weight)});
@@ -572,7 +573,7 @@ struct CalibSession {
 };
 
 struct OpenedCache {
-  Safetensors file;
+  std::shared_ptr<Safetensors> file;
   std::vector<LayerPayload> views;
 };
 
@@ -593,8 +594,9 @@ std::optional<OpenedCache> try_open_cache(QuantConfig& cfg, const CachePlan& cac
   }();
   if (!file) return std::nullopt;
   try {
-    auto views = inspect_layers(cfg, *file, cache.path, specs);
-    return OpenedCache{std::move(*file), std::move(views)};
+    auto owner = std::make_shared<Safetensors>(std::move(*file));
+    auto views = inspect_layers(cfg, *owner, cache.path, specs);
+    return OpenedCache{std::move(owner), std::move(views)};
   } catch (const std::exception& err) {
     file.reset();
     quant::detail::unlink_corrupt_cache(cfg.tag, cache.path, err.what());
@@ -602,7 +604,8 @@ std::optional<OpenedCache> try_open_cache(QuantConfig& cfg, const CachePlan& cac
   }
 }
 
-int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const Safetensors& src_file,
+int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
+                    const std::shared_ptr<const Safetensors>& src_owner,
                     const std::filesystem::path& src_path, Heap& scratch, const W4A4LoadOptions& opts,
                     std::span<const quant::LinearSpec> specs, std::span<const LayerPayload> views,
                     std::size_t effective_budget_bytes, Clock::time_point t_load_start, std::string_view label,
@@ -636,16 +639,23 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const
         }
         const std::size_t lbytes = layer_weight_bytes(cfg, specs[idx], v.rank, v.group_size, !v.smooth.empty());
         void* out_mem = l.alloc(lbytes);
-        std::byte* host_blk = l.block_stage ? model.heap.host_mut_at(model.weights.block_offset[i]) : nullptr;
+        const ByteSource code_src = src_owner->slice(v.weight.data(), v.weight.size());
+        const bool borrow_codes = l.block_stage && code_src.file != nullptr &&
+                                  os::MappedFile::prefers_file_backed_tail(l.total_logical_bytes);
+        std::byte* host_blk = (l.block_stage && !borrow_codes) ? model.heap.host_mut_at(model.weights.block_offset[i]) : nullptr;
         const std::uintptr_t stage_base = l.block_stage ? reinterpret_cast<std::uintptr_t>(l.block_stage) : 0;
         const linear::Weight out =
-            upload_layer(l, &src_file, cfg, specs[idx], v, stage, out_mem, l.block_stage ? &host_copies : nullptr,
-                         host_blk, stage_base);
+            upload_layer(l, src_owner.get(), cfg, specs[idx], v, stage, out_mem,
+                         (l.block_stage && !borrow_codes) ? &host_copies : nullptr, host_blk, stage_base, borrow_codes);
         if (l.block_stage) {
           const std::size_t layer_intra = reinterpret_cast<std::uintptr_t>(out_mem) - stage_base;
           const std::size_t codes_intra = reinterpret_cast<std::uintptr_t>(out.codes) - stage_base;
           const std::size_t codes_end = codes_intra + v.weight.size();
           const std::size_t layer_end = layer_intra + lbytes;
+          if (borrow_codes) {
+            model.heap.borrow_range(model.weights.block_offset[i] + codes_intra, v.weight.size(),
+                                    {src_owner, code_src.file}, code_src.offset_bytes);
+          }
           if (codes_intra > layer_intra) d2h_ranges.push_back({layer_intra, codes_intra - layer_intra});
           if (layer_end > codes_end) d2h_ranges.push_back({codes_end, layer_end - codes_end});
         }
@@ -661,9 +671,9 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const
   const bool drop_page_cache =
       mem.total_bytes > 0 &&
       (mem.total_bytes < (std::size_t(48) << 30) ||
-       mem.effective_available_bytes() < src_file.total_bytes() + (std::size_t(16) << 30));
-  if (model.heap.borrowed_bytes() == 0 && drop_page_cache) {
-    src_file.advise_dontneed();
+       mem.effective_available_bytes() < src_owner->total_bytes() + (std::size_t(16) << 30));
+  if (drop_page_cache) {
+    src_owner->advise_dontneed();
     os::trim_working_set(std::size_t(256) << 20);
   }
   const double secs = std::chrono::duration<double>(Clock::now() - t_load_start).count();
@@ -927,7 +937,7 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
   const auto specs = build_block_specs(linears, cfg);
   if (self_contained) {
     const auto views = inspect_layers(cfg, l.file, checkpoint, specs);
-    return load_from_views(cfg, model, l, l.file, checkpoint, scratch, opts, specs, views, effective_budget_bytes, t_load_start,
+    return load_from_views(cfg, model, l, l.checkpoint_owner, checkpoint, scratch, opts, specs, views, effective_budget_bytes, t_load_start,
                            cfg.is_nvfp4() ? "loaded" : "self-contained", {}, expected_branch_bytes, branch_non_block_bytes);
   }
 

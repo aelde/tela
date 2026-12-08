@@ -65,7 +65,11 @@ std::optional<std::size_t> parse_env_mb_bytes(const char* name) noexcept {
   return static_cast<std::size_t>(mb) << 20;
 }
 
+std::atomic<std::size_t> g_host_ram_budget_bytes{0};
+
 std::size_t host_mem_override_bytes() noexcept {
+  const std::size_t explicit_bytes = g_host_ram_budget_bytes.load(std::memory_order_acquire);
+  if (explicit_bytes > 0) return explicit_bytes;
   const auto parsed = parse_env_mb_bytes("H3_HOST_RAM_MB");
   return parsed && *parsed > 0 ? *parsed : 0;
 }
@@ -191,6 +195,58 @@ LinuxMemInfo read_proc_meminfo() noexcept {
   }
   return info;
 }
+
+#ifdef __linux__
+std::optional<std::size_t> read_cgroup_u64(const fs::path& path) noexcept {
+  try {
+    std::ifstream in(path);
+    std::string tok;
+    if (!(in >> tok) || tok == "max") return std::nullopt;
+    char* end = nullptr;
+    const unsigned long long val = std::strtoull(tok.c_str(), &end, 10);
+    if (end == tok.c_str() || *end != 0) return std::nullopt;
+    return static_cast<std::size_t>(val);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+struct CgroupMemCap {
+  std::size_t limit = std::numeric_limits<std::size_t>::max();
+  std::size_t available = std::numeric_limits<std::size_t>::max();
+};
+
+CgroupMemCap read_cgroup_v2_mem() noexcept {
+  CgroupMemCap cap;
+  try {
+    std::ifstream cg("/proc/self/cgroup");
+    std::string rel;
+    for (std::string line; std::getline(cg, line);) {
+      if (line.rfind("0::", 0) == 0) {
+        rel = line.substr(3);
+        break;
+      }
+    }
+    while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n')) rel.pop_back();
+    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+    const fs::path root_dir("/sys/fs/cgroup");
+    fs::path dir = rel.empty() ? root_dir : (root_dir / rel);
+    for (int depth = 0; depth < 64; ++depth) {
+      if (const auto lim = read_cgroup_u64(dir / "memory.max")) {
+        cap.limit = std::min(cap.limit, *lim);
+        const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
+        cap.available = std::min(cap.available, *lim > cur ? *lim - cur : std::size_t(0));
+      }
+      if (dir == root_dir) break;
+      const fs::path parent = dir.parent_path();
+      if (parent.empty() || parent == dir) break;
+      dir = parent;
+    }
+  } catch (...) {
+  }
+  return cap;
+}
+#endif
 
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
 std::size_t free_huge_buddy_bytes() noexcept {
@@ -910,10 +966,21 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
 #endif
 }
 
-bool MappedFile::prefers_file_backed_tail() noexcept {
+bool MappedFile::prefers_file_backed_tail(std::size_t need_bytes) noexcept {
 #ifdef _WIN32
+  (void)need_bytes;
   return true;
 #else
+  if (host_ram_budget_bytes() > 0) return true;
+  const HostMemInfo mem = host_mem_info();
+  if (mem.total_bytes == 0) return false;
+  constexpr std::size_t k_tight_host_bytes = std::size_t(24) << 30;
+  constexpr std::size_t k_tail_headroom_bytes = std::size_t(4) << 30;
+  if (mem.total_bytes <= k_tight_host_bytes) return true;
+  if (need_bytes > 0) {
+    const std::size_t avail = mem.effective_available_bytes();
+    return avail < k_tail_headroom_bytes || need_bytes > avail - k_tail_headroom_bytes;
+  }
   return false;
 #endif
 }
@@ -930,6 +997,10 @@ bool MappedFile::prefers_cached_read_cold() const noexcept {
 #ifdef __linux__
   if (!direct_ || size_ == 0 || path_.empty()) return false;
   std::call_once(direct_->cache_fit_once, [&] {
+    if (prefers_file_backed_tail()) {
+      direct_->cold_use_cached = false;
+      return;
+    }
     const HostMemInfo mem = host_mem_info();
     if (mem.total_bytes == 0) {
       direct_->cold_use_cached = false;
@@ -1347,6 +1418,14 @@ HostMemInfo host_mem_info() noexcept {
   info.available_bytes = lm.available;
   info.commit_available_bytes = lm.available;
   info.reclaimable_ws_bytes = 0;
+#ifdef __linux__
+  const CgroupMemCap cg = read_cgroup_v2_mem();
+  if (cg.limit < std::numeric_limits<std::size_t>::max()) {
+    info.total_bytes = info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit) : cg.limit;
+    info.available_bytes = std::min(info.available_bytes, cg.available);
+    info.commit_available_bytes = std::min(info.commit_available_bytes, cg.available);
+  }
+#endif
 #endif
   if (const std::size_t over = host_mem_override_bytes(); over > 0) {
     info.total_bytes = over;
@@ -1423,6 +1502,12 @@ std::size_t host_mem_total_bytes() noexcept { return host_mem_info().total_bytes
 
 std::size_t host_mem_available_bytes() noexcept { return host_mem_info().available_bytes; }
 
+std::size_t host_ram_budget_bytes() noexcept { return host_mem_override_bytes(); }
+
+void set_host_ram_budget_bytes(std::size_t bytes) noexcept {
+  g_host_ram_budget_bytes.store(bytes, std::memory_order_release);
+}
+
 std::size_t host_pin_limit_bytes() noexcept {
   if (const auto parsed = parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB")) return *parsed;
   const std::size_t total = host_mem_total_bytes();
@@ -1473,6 +1558,19 @@ void sync_file(std::FILE* fp, const fs::path& path) {
 #else
   const int fd = ::fileno(fp);
   if (fd < 0 || ::fsync(fd) != 0) throw std::runtime_error(path.string() + ": fsync failed");
+#endif
+}
+
+void drop_file_cache(std::FILE* fp) noexcept {
+#ifdef __linux__
+  if (!fp) return;
+  const int fd = ::fileno(fp);
+  if (fd >= 0) {
+    (void)::fdatasync(fd);
+    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  }
+#else
+  (void)fp;
 #endif
 }
 

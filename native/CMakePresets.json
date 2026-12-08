@@ -56,6 +56,26 @@
       "cacheVariables": {
         "H3_TESTS": "OFF"
       }
+    },
+    {
+      "name": "cpu-asan",
+      "inherits": "sm89",
+      "displayName": "CPU tests with ASan + UBSan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
+      }
+    },
+    {
+      "name": "cpu-tsan",
+      "inherits": "sm89",
+      "displayName": "CPU tests with TSan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread"
+      }
     }
   ],
   "buildPresets": [
@@ -82,6 +102,40 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "cpu-asan",
+      "configurePreset": "cpu-asan",
+      "targets": [
+        "test_core_os",
+        "test_core_arena",
+        "test_core_duty",
+        "test_core_oom_report",
+        "test_core_ring_pin",
+        "test_core_safetensors",
+        "test_core_safetensors_sharded",
+        "test_vram_pick",
+        "test_spill_file_lifecycle_and_stale_sweep",
+        "test_os_cgroup_mem_info",
+        "test_concurrency"
+      ]
+    },
+    {
+      "name": "cpu-tsan",
+      "configurePreset": "cpu-tsan",
+      "targets": [
+        "test_core_os",
+        "test_core_arena",
+        "test_core_duty",
+        "test_core_oom_report",
+        "test_core_ring_pin",
+        "test_core_safetensors",
+        "test_core_safetensors_sharded",
+        "test_vram_pick",
+        "test_spill_file_lifecycle_and_stale_sweep",
+        "test_os_cgroup_mem_info",
+        "test_concurrency"
+      ]
     }
   ],
   "testPresets": [
@@ -92,6 +146,30 @@
         "outputOnFailure": true
       },
       "displayName": "CPU tests only: GPU tests (l0, l1) run inside a hold, through gpu-run or flock",
+      "filter": {
+        "include": {
+          "label": "cpu"
+        }
+      }
+    },
+    {
+      "name": "cpu-asan",
+      "configurePreset": "cpu-asan",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "cpu"
+        }
+      }
+    },
+    {
+      "name": "cpu-tsan",
+      "configurePreset": "cpu-tsan",
+      "output": {
+        "outputOnFailure": true
+      },
       "filter": {
         "include": {
           "label": "cpu"

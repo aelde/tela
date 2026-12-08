@@ -331,6 +331,8 @@ struct Codecs::Impl {
         .vram_budget_bytes = vram_budget.load(std::memory_order_acquire),
         .added_tokens = model::prompt_format::added_tokens(),
         .saliency_layers = {24, 40},
+        .spill_dir = paths.spill_dir,
+        .spill_session = paths.spill_session,
     };
     auto loaded = text_encoder::open(paths.text_encoder, tokenizer_dir, opts);
     std::lock_guard<std::mutex> lock(state_mu);
@@ -356,7 +358,7 @@ struct Codecs::Impl {
     consume_prefetch();
     return ensure_slot(video_dec, [&] {
       check_file(paths.video_vae_decode, "video VAE decoder");
-      return init_video_dec(vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision),
+      return init_video_dec(vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, 0, nullptr, paths.spill_session, paths.spill_dir),
                             paths.vae_decode_precision);
     });
   }
@@ -983,7 +985,7 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
           if (cancel->load(std::memory_order_acquire)) break;
           if (st == Stage::video_dec)
             res.video_dec =
-                vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, threads, cancel.get());
+                vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, threads, cancel.get(), paths.spill_session, paths.spill_dir);
           else if (st == Stage::image_dec)
             res.image_dec = vae::ImageDecoder::load(paths.image_vae, threads, cancel.get());
           else if (st == Stage::audio_dec)

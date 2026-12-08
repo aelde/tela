@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/log.h"
 #include "core/os.h"
+#include "core/spill_file.h"
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/ring.h"
@@ -208,6 +209,7 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
           .hessians_dir = o.hessians,
           .adapter_overlay = overlay,
           .explicit_models_dir = o.has_explicit_models ? o.models : fs::path{},
+          .spill_dir = o.spill_dir,
           .vram_budget = o.vram_budget_bytes,
           .nvfp4_hadamard = o.is_nvfp4_hadamard,
           .on_calibrate = std::move(on_cal)};
@@ -623,6 +625,7 @@ class H3Pipeline final : public engine::Pipeline {
         if (is_recodecs) codecs_.reset();
       }
       options_ = next;
+      if (next.has_explicit_host_ram) os::set_host_ram_budget_bytes(next.host_ram_bytes);
       model_.vram_budget = next.vram_budget_bytes;
       if (is_reload) {
         load_weights(stream, fn, ctx);
@@ -665,6 +668,7 @@ class H3Pipeline final : public engine::Pipeline {
         write_banner(since_ms(start) / 1000.0);
     } catch (...) {
       options_ = before;
+      if (next.has_explicit_host_ram) os::set_host_ram_budget_bytes(before.host_ram_bytes);
       model_.vram_budget = before.vram_budget_bytes;
       model_.profile = prev_profile;
       gpu_name_ = prev_gpu;
@@ -916,7 +920,11 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   engine::Codecs& ensure_codecs() {
-    if (!codecs_) codecs_ = std::make_unique<engine::Codecs>(model::make_codec_paths(options_));
+    if (!codecs_) {
+      auto cp = model::make_codec_paths(options_);
+      cp.spill_session = spill_session_;
+      codecs_ = std::make_unique<engine::Codecs>(cp);
+    }
     return *codecs_;
   }
 
@@ -988,6 +996,14 @@ class H3Pipeline final : public engine::Pipeline {
     }
     if (stream) gpu::sync_setup(stream);
     clear_model_state(false);
+    if (os::MappedFile::prefers_file_backed_tail() || options_.has_explicit_spill_dir) {
+      if (!spill_session_) {
+        const fs::path sdir = options_.spill_dir.empty() ? parse::default_spill_dir() : options_.spill_dir;
+        spill_session_ = std::make_shared<SpillSession>(sdir);
+      }
+      model_.heap.set_spill_session(spill_session_);
+      model_.branch_heap.set_spill_session(spill_session_);
+    }
     if (!codecs_) start_text_prefault();
     model::load(model_, options_.checkpoint, stack, stream, w4a4_opts);
     if (!loras_with(eff, lora::Apply::branch).empty()) model::attach_branches(model_, stack, stream);
@@ -1513,6 +1529,7 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   model::Options options_;
+  std::shared_ptr<SpillSession> spill_session_;
   model::Model model_;
   std::unique_ptr<engine::Codecs> codecs_;
   engine::Cache cache_;

@@ -7,6 +7,10 @@
 #include <cstring>
 #include <ctime>
 
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
 namespace {
 
 volatile std::sig_atomic_t g_stop = 0;
@@ -21,6 +25,9 @@ void on_signal(int) { g_stop = 1; }
 }
 
 int main(int argc, char** argv) {
+#ifdef __linux__
+  (void)::prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
   long long leave_mib = -1;
   int device = 0;
   for (int i = 1; i < argc; ++i) {

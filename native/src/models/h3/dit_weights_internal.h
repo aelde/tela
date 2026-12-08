@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/math.h"
+#include "core/parse.h"
+#include "core/spill_file.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "kernels/linear/calibrate_int4.h"
@@ -53,8 +55,11 @@ struct Load {
   std::vector<HostCopy>* block_host_copies = nullptr;
   std::vector<DevCopy>* block_dev_copies = nullptr;
   std::vector<std::pair<std::size_t, std::size_t>>* block_d2h_ranges = nullptr;
+  std::filesystem::path spill_dir;
+  std::size_t total_logical_bytes = 0;
   std::size_t block_base_offset = 0;
   std::size_t block_stage_bytes = 0;
+  bool block_spill = false;
 
   void* alloc(std::size_t bytes, std::size_t align = 256, std::shared_ptr<const os::MappedFile> mapping = {},
               std::size_t file_offset = 0) const {
@@ -124,6 +129,7 @@ const T* upload(const Load& l, const std::string& name, const std::vector<std::i
 
 const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count);
 linear::Weight wrap_weight(void* memory, linear::Format format, int rows, int cols);
+linear::Weight wrap_weight(void* codes, float* scale, linear::Format format, int rows, int cols);
 linear::Format check_linear(const Load& l, const lora::Linear& linear);
 linear::Weight load_linear(const Load& l, const lora::Linear& linear, linear::Format target);
 void check_counts(const Load& l);
@@ -176,6 +182,16 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
       (w.non_block_bytes + total_blocks + expected_branch_bytes + std::max(arena_floor, scratch_full) <= effective_budget_bytes)
           ? block_count
           : vram::fit_resident(vram::sat_sub(effective_budget_bytes, w.non_block_bytes + reserve), aligned_bytes);
+  l.total_logical_bytes = total_logical;
+  std::size_t non_res_bytes = 0;
+  for (int i = resident; i < block_count; ++i) non_res_bytes += aligned_bytes[i];
+  const bool spill_non_resident =
+      (resident < block_count) && os::MappedFile::prefers_file_backed_tail(total_logical);
+  if (spill_non_resident && !model.heap.spill_session()) {
+    const std::filesystem::path dir = l.spill_dir.empty() ? parse::default_spill_dir() : l.spill_dir;
+    model.heap.set_spill_session(
+        std::make_shared<SpillSession>(dir, host_direct_non_resident ? std::size_t(0) : non_res_bytes));
+  }
   on_plan_fn(resident);
   std::byte* stage_buf = nullptr;
   std::vector<HostCopy> host_copies;
@@ -191,6 +207,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
       load.block_host_copies = nullptr;
       load.block_dev_copies = nullptr;
       load.block_d2h_ranges = nullptr;
+      load.block_spill = false;
     }
   };
   for (int i = 0; i < block_count; ++i) {
@@ -203,6 +220,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
     if (i >= resident) {
       l.block_base_offset = w.block_offset[i];
       l.block_stage_bytes = stage_bytes;
+      l.block_spill = spill_non_resident && model.heap.spill_session() != nullptr;
       if (host_direct_non_resident) {
         host_copies.clear();
         l.block_host_direct = true;
@@ -231,7 +249,11 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
     }
     w.block_span[i].header_bytes = model.heap.used() - w.block_offset[i];
     if (streamed_single_lin) {
-      download_stage_range(l, model.heap.host_mut_at(w.block_offset[i]), stage_buf, w.block_span[i].header_bytes);
+      if (l.block_spill) {
+        model.heap.spill_device_range(w.block_offset[i], w.block_span[i].header_bytes, stage_buf, "dit_hdr", l.stream);
+      } else {
+        download_stage_range(l, model.heap.host_mut_at(w.block_offset[i]), stage_buf, w.block_span[i].header_bytes);
+      }
       block = rebase_block_header(block, reinterpret_cast<std::uintptr_t>(stage_buf),
                                   model.heap.base_address() + w.block_offset[i]);
     }
@@ -244,7 +266,11 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
       w.block_span[i].linear_offset[j] = lin_off - w.block_offset[i];
       w.block_span[i].linear_bytes[j] = lin_bytes;
       if (streamed_single_lin) {
-        download_stage_range(l, model.heap.host_mut_at(lin_off), stage_buf, lin_bytes);
+        if (l.block_spill) {
+          model.heap.spill_device_range(lin_off, lin_bytes, stage_buf, "dit_lin", l.stream);
+        } else {
+          download_stage_range(l, model.heap.host_mut_at(lin_off), stage_buf, lin_bytes);
+        }
         *slots[j] = rebase_linear(*slots[j], reinterpret_cast<std::uintptr_t>(stage_buf),
                                   model.heap.base_address() + lin_off);
       }

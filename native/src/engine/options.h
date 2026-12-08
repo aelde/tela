@@ -34,6 +34,8 @@ struct Options {
   std::vector<lora::File> loras;
   int device = 0;
   std::size_t vram_budget_bytes = 0;
+  std::size_t host_ram_bytes = 0;
+  std::filesystem::path spill_dir;
   int gpu_limit = 100;
   PreviewMode preview = PreviewMode::auto_;
   bool is_cache = true;
@@ -53,6 +55,8 @@ struct Options {
   bool has_reset = false;
   bool has_explicit_models = false;
   bool has_explicit_vram_budget = false;
+  bool has_explicit_host_ram = false;
+  bool has_explicit_spill_dir = false;
   bool has_explicit_gpu_limit = false;
   bool has_explicit_preload_codecs = false;
   bool has_explicit_text_encoder = false;

@@ -87,7 +87,7 @@ struct Encoder {
                                    "; use --quant text=w4a8, --quant text=int8, or --quant text=int4");
         }
       }
-      host = load_nvfp4(*file, cfg, opts.precision, load_vis, opts.allow_pin);
+      host = load_nvfp4(*file, cfg, opts.precision, load_vis, opts.allow_pin, opts.spill_session, opts.spill_dir);
     } else if (ckpt_is_nvfp4) {
       throw std::runtime_error(checkpoint.string() +
                                ": checkpoint is NVFP4; pass --quant text=nvfp4 or --quant text=nvfp4a8");
@@ -101,11 +101,11 @@ struct Encoder {
                (ckpt_is_bf16 && opts.precision == WeightPrecision::int8)) {
       host = load_bf16(*file, cfg, load_vis, opts.allow_pin);
     } else if (opts.precision == WeightPrecision::int4) {
-      host = load_w4(*file, cfg, checkpoint, load_vis);
+      host = load_w4(*file, cfg, checkpoint, load_vis, opts.spill_session, opts.spill_dir);
     } else {
       host = load(*file, cfg, load_vis, opts.allow_pin);
     }
-    if (host.region) file.reset();
+    if (host.region || !host.mapped_files.empty()) file.reset();
   }
 };
 
@@ -951,7 +951,13 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
         batch.clear();
         batch.reserve(layer_copies.size());
         for (const Copy& c : layer_copies) {
-          if (from_mmap) {
+          if (c.file) {
+            const auto off = c.file->offset_of(c.host, c.bytes);
+            if (!off) throw std::invalid_argument("qwen3vl: copy outside mapped file");
+            const ByteSource src{c.host, c.bytes, c.file, *off};
+            if (!used_mmap && detail::source_uses_mmap(src)) used_mmap = true;
+            batch.push_back({dev[s] + c.offset, src});
+          } else if (from_mmap) {
             const ByteSource src = e.file->slice(c.host, c.bytes);
             if (!used_mmap && detail::source_uses_mmap(src)) used_mmap = true;
             batch.push_back({dev[s] + c.offset, src});
@@ -1225,9 +1231,10 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
     run_vision_pieces(*pinned_ring, cfg, e.host.vision_piece_count, s.spans, at(Layout::vision_scratch), vout,
                       plan.max_vision_patches, stream);
   } else {
+    if (!e.uploader) e.uploader = std::make_unique<PinnedUploader>("text_layer_unpinned");
     Pieces v_only{{e.host.pieces.copies.begin(), e.host.pieces.copies.begin() + e.host.vision_piece_count},
                   e.host.pieces.slot_bytes};
-    Ring v_ring(v_only, plan.ring_slots, at(Layout::ring), stream);
+    Ring v_ring(v_only, plan.ring_slots, at(Layout::ring), stream, e.uploader.get());
     v_ring.prefetch();
     run_vision_pieces(v_ring, cfg, e.host.vision_piece_count, s.spans, at(Layout::vision_scratch), vout,
                       plan.max_vision_patches, stream);

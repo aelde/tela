@@ -105,7 +105,8 @@ CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size,
 Heap::~Heap() noexcept { release(); }
 
 Heap::Heap(Heap&& other) noexcept
-    : borrowed_(std::move(other.borrowed_)),
+    : spill_session_(std::move(other.spill_session_)),
+      borrowed_(std::move(other.borrowed_)),
       uploader_(std::move(other.uploader_)),
       base_(std::exchange(other.base_, 0)),
       reserved_(std::exchange(other.reserved_, 0)),
@@ -129,6 +130,7 @@ Heap::Heap(Heap&& other) noexcept
 Heap& Heap::operator=(Heap&& other) noexcept {
   if (this != &other) {
     release();
+    spill_session_ = std::move(other.spill_session_);
     borrowed_ = std::move(other.borrowed_);
     uploader_ = std::move(other.uploader_);
     base_ = std::exchange(other.base_, 0);
@@ -488,6 +490,53 @@ void Heap::reset() {
   clear_allocations();
 }
 
+void Heap::borrow_range(std::size_t offset, std::size_t bytes, std::shared_ptr<const os::MappedFile> file,
+                        std::size_t file_offset) {
+  if (bytes == 0) throw std::invalid_argument("Heap::borrow_range: bytes must be nonzero");
+  if (!file) throw std::invalid_argument("Heap::borrow_range: null file");
+  const std::size_t limit = used_ > 0 ? used_ : host_reserved_;
+  if (offset > limit || bytes > limit - offset)
+    throw std::out_of_range("Heap::borrow_range: range exceeds heap");
+  if (file_offset > file->size() || bytes > file->size() - file_offset)
+    throw std::out_of_range("Heap::borrow_range: file range past EOF");
+  const auto it = std::lower_bound(borrowed_.begin(), borrowed_.end(), offset,
+                                   [](const Borrowed& span, std::size_t off) { return span.offset < off; });
+  if (it != borrowed_.begin()) {
+    const Borrowed& prev = *std::prev(it);
+    if (prev.offset + prev.bytes > offset)
+      throw std::logic_error("Heap::borrow_range: overlapping borrowed span");
+  }
+  if (it != borrowed_.end() && offset + bytes > it->offset)
+    throw std::logic_error("Heap::borrow_range: overlapping borrowed span");
+  const std::ptrdiff_t pos = it - borrowed_.begin();
+  std::unique_ptr<PinnedUploader> first_uploader;
+  if (!uploader_) first_uploader = std::make_unique<PinnedUploader>("heap_borrow", PinnedUploader::k_default_slot_bytes);
+  borrowed_.reserve(borrowed_.size() + 1);
+  if (first_uploader) uploader_ = std::move(first_uploader);
+  borrowed_.insert(borrowed_.begin() + pos, {offset, bytes, std::move(file), file_offset});
+  unpin_shadow();
+  if (host_) host_->decommit(offset, bytes);
+}
+
+void Heap::spill_device_range(std::size_t offset, std::size_t bytes, const void* src_dev, std::string_view tag,
+                              cudaStream_t stream) {
+  if (bytes == 0) return;
+  if (!src_dev) throw std::invalid_argument("Heap::spill_device_range: null device pointer");
+  if (offset > used_ || bytes > used_ - offset)
+    throw std::out_of_range("Heap::spill_device_range: range exceeds heap");
+  if (!spill_session_) throw std::logic_error("Heap::spill_device_range: no SpillSession attached");
+  ensure_host(used_, k_no_tail);
+  if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("heap_spill", PinnedUploader::k_default_slot_bytes);
+  const std::vector<Copy> spans = sources(offset, bytes);
+  const auto* base_dev = static_cast<const std::byte*>(src_dev);
+  for (const Copy& span : spans) {
+    if (span.file || span.bytes == 0) continue;
+    SpillRange spilled = spill_session_->write_device(tag, base_dev + span.offset, span.bytes, stream, *uploader_);
+    borrow_range(offset + span.offset, span.bytes, std::move(spilled.file), spilled.file_offset);
+  }
+  if (host_) host_->decommit(offset, bytes);
+}
+
 std::size_t Heap::borrowed_bytes() const noexcept {
   std::size_t bytes = 0;
   for (const Borrowed& span : borrowed_) bytes += span.bytes;
@@ -551,30 +600,39 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
       ensure_host(used_, k_no_tail);
       const std::size_t snap_bytes = snap_end - target_mapped;
       const std::vector<Copy> copies = sources(target_mapped, snap_bytes);
-      bool need_bounce = false;
-      if (!host_->is_pinned()) {
+      const bool use_spill = spill_session_ != nullptr && os::MappedFile::prefers_file_backed_tail(snap_bytes);
+      if (use_spill) {
         for (const Copy& copy : copies) {
-          if (!copy.file && copy.bytes >= k_bounce_min_bytes) {
-            need_bounce = true;
-            break;
+          if (copy.file) continue;
+          const std::size_t abs_off = target_mapped + copy.offset;
+          spill_device_range(abs_off, copy.bytes, reinterpret_cast<const void*>(base_ + abs_off), "heap_park", stream);
+        }
+      } else {
+        bool need_bounce = false;
+        if (!host_->is_pinned()) {
+          for (const Copy& copy : copies) {
+            if (!copy.file && copy.bytes >= k_bounce_min_bytes) {
+              need_bounce = true;
+              break;
+            }
           }
         }
-      }
-      PinnedUploader* d2h_up = uploader_.get();
-      std::unique_ptr<PinnedUploader> temp_up;
-      if (need_bounce && !d2h_up) {
-        temp_up = std::make_unique<PinnedUploader>("heap_evict", PinnedUploader::k_default_slot_bytes);
-        d2h_up = temp_up.get();
-      }
-      for (const Copy& copy : copies) {
-        if (copy.file) continue;
-        const std::size_t abs_off = target_mapped + copy.offset;
-        host_->commit(abs_off, copy.bytes);
-        if (d2h_up && !host_->is_pinned() && copy.bytes >= k_bounce_min_bytes) {
-          d2h_up->download(host_->data() + abs_off, reinterpret_cast<const void*>(base_ + abs_off), copy.bytes, stream);
-        } else {
-          CUDA_CHECK(cudaMemcpyAsync(host_->data() + abs_off, reinterpret_cast<const void*>(base_ + abs_off),
-                                     copy.bytes, cudaMemcpyDeviceToHost, stream));
+        PinnedUploader* d2h_up = uploader_.get();
+        std::unique_ptr<PinnedUploader> temp_up;
+        if (need_bounce && !d2h_up) {
+          temp_up = std::make_unique<PinnedUploader>("heap_evict", PinnedUploader::k_default_slot_bytes);
+          d2h_up = temp_up.get();
+        }
+        for (const Copy& copy : copies) {
+          if (copy.file) continue;
+          const std::size_t abs_off = target_mapped + copy.offset;
+          host_->commit(abs_off, copy.bytes);
+          if (d2h_up && !host_->is_pinned() && copy.bytes >= k_bounce_min_bytes) {
+            d2h_up->download(host_->data() + abs_off, reinterpret_cast<const void*>(base_ + abs_off), copy.bytes, stream);
+          } else {
+            CUDA_CHECK(cudaMemcpyAsync(host_->data() + abs_off, reinterpret_cast<const void*>(base_ + abs_off),
+                                       copy.bytes, cudaMemcpyDeviceToHost, stream));
+          }
         }
       }
     }

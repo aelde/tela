@@ -52,7 +52,7 @@ class MappedFile {
   void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
   std::optional<std::size_t> offset_of(const void* ptr, std::size_t bytes) const noexcept;
   bool is_cached(std::size_t offset_bytes, std::size_t bytes) const noexcept;
-  static bool prefers_file_backed_tail() noexcept;
+  static bool prefers_file_backed_tail(std::size_t need_bytes = 0) noexcept;
   bool prefers_cached_read() const noexcept;
   bool prefers_cached_read_cold() const noexcept;
   std::size_t direct_align_bytes() const noexcept;
@@ -137,12 +137,15 @@ HostMemInfo host_mem_info() noexcept;
 HostRangeResidency host_range_residency(const void* ptr, std::size_t bytes) noexcept;
 std::size_t host_mem_available_bytes() noexcept;
 std::size_t host_mem_total_bytes() noexcept;
+std::size_t host_ram_budget_bytes() noexcept;
+void set_host_ram_budget_bytes(std::size_t bytes) noexcept;
 std::size_t host_pin_limit_bytes() noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 
 std::FILE* open_file_write(const std::filesystem::path& path) noexcept;
 void sync_file(std::FILE* fp, const std::filesystem::path& path);
+void drop_file_cache(std::FILE* fp) noexcept;
 void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path, bool accept_existing_on_race = false);
 const char* cuda_driver_library_name() noexcept;
 void* load_library(const char* name) noexcept;
